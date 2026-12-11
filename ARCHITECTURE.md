@@ -1,136 +1,81 @@
 # lmux Architecture
 
+This describes the code as it is. Plans live in the roadmap, not here.
+
 ## Overview
 
-lmux is a native Linux terminal emulator for running AI coding agents in parallel. It's a port of cmux (macOS) to Linux using C core + Python GTK3/VTE.
+lmux is a Linux terminal multiplexer for running several CLI coding agents
+side by side. It started as a Linux take on [cmux](https://github.com/manaflow-ai/cmux)
+(macOS). It has three parts:
 
-## Architecture Layers
+- **`lmux daemon`** (C17, `liblmux_core.a` + `src/cli/main.c`): owns every
+  workspace, surface and pane, and every pane's pty. It keeps running when no
+  window is open.
+- **`lmux` CLI** (C, the same binary): sends one JSON request per connection
+  to the daemon's Unix socket. Agents running inside panes use it too.
+- **GUI** (Python, GTK3 + VTE, `gui/`): a client that renders the daemon's
+  panes. It starts the daemon if none is running, and falls back to local
+  shells if it cannot. An experimental GTK4 port lives in `gui/gtk4/`.
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                  Python GUI (GTK3/VTE)                   │
-│  main.py, sidebar.py, terminal.py, panes.py,            │
-│  command_palette.py, browser.py, workspace_groups.py,    │
-│  shortcuts.py, browser_api.py, browser_import.py,        │
-│  localization.py                                         │
-├─────────────────────────────────────────────────────────┤
-│                  Python CLI (entry point)                 │
-│                    lmux/cli/*.py                         │
-├─────────────────────────────────────────────────────────┤
-│                 C Core (liblmux_core)                   │
-│  main.c, server.c, model.c, osc.c, config.c, lmux.h    │
-├─────────────────────────────────────────────────────────┤
-│               Terminal Emulator Backend                  │
-│              VTE (libvte-2.91) or custom                │
-└─────────────────────────────────────────────────────────┘
+  lmux CLI / scripts / agents        GUI (GTK3 + VTE)       tmux -C clients
+            │                          │   ▲ view pty (SCM_RIGHTS)    │
+            └────────── Unix socket, newline-delimited JSON ──────────┘
+                                       │
+  ┌────────────────────────────────────▼───────────────────────────────┐
+  │ lmux daemon                                                        │
+  │  server.c     socket server, SO_PEERCRED same-UID check, rate limit│
+  │  model.c      model + command dispatch (dispatch_command)          │
+  │  registry.c   command table for list-commands / --help             │
+  │  json.c       request field extraction, reply escaping             │
+  │  control.c    tmux control-mode (-C) framing and notifications     │
+  │  format.c     tmux-style #{...} format expander                    │
+  │  osc.c        OSC 9/99/777 notifications, OSC 133 command marks    │
+  │  config.c     ~/.config/lmux/config.json                           │
+  │  http_server.c optional loopback log server (/api/logs)            │
+  │                                                                    │
+  │  panes ── real pty ── shell / agent process                        │
+  └────────────────────────────────────────────────────────────────────┘
 ```
 
-## Feature Parity with cmux
+## Model
 
-### Implemented (Core Features)
-- [x] Workspace management (create, close, focus, rename, reorder)
-- [x] Surface (tab) management
-- [x] Pane splitting (horizontal/vertical)
-- [x] Socket protocol (JSON IPC)
-- [x] Basic sidebar with workspace list
-- [x] Terminal widget using VTE
-- [x] SSH workspace support
-- [x] Notification system (OSC 9/99/777)
-- [x] Session save/restore
-- [x] Config management
-- [x] Command palette
-- [x] Agent integration (claude-code, opencode, codex, aider, goose)
-- [x] Focus history
-- [x] Hook scripts for custom commands
-- [x] Workspace groups (config-based)
-- [x] Browser panel
-- [x] Web dashboard (headless mode)
-- [x] GPU rendering (GTK4 experimental)
-- [x] **Customizable keyboard shortcuts** ✅
-- [x] **Workspace groups GUI** ✅
-- [x] **Browser scriptable API** ✅
-- [x] **Browser import** ✅
-- [x] **Auto-update system** ✅
-- [x] **Localization system** ✅
+```
+daemon
+ └── Workspace         named group of tabs; cwd, git branch, ports, env
+      └── Surface      a tab
+           └── Pane    a terminal (shell, agent, or ssh), split tree
+```
 
-### Missing (Priority Order)
+Panes record `split_from` / `split_dir`, so a client can rebuild the split
+tree. Windows, session groups, paste buffers, hooks, feed panels and
+notifications hang off the same `lmux_app` state. One `pthread_rwlock_t`
+guards the model; read-only commands take the read lock.
 
-#### P0 - Core Functionality
-1. ~~Daemon session management~~ ✅ Implemented
-2. ~~Agent process spawning~~ ✅ Implemented
-3. ~~Full CLI commands~~ ✅ Implemented
-4. ~~Workspace groups~~ ✅ Implemented (config-based)
-
-#### P1 - UI Enhancements
-5. ~~Panel system~~ ✅ Implemented (Browser panel)
-6. ~~Settings UI~~ ✅ Implemented (configurable keybindings)
-7. **File explorer** - Sidebar file tree with git status
-
-#### P2 - Advanced Features
-8. ~~SSH workspace~~ ✅ Implemented
-9. **Tiling window manager** - Built-in layout management
-10. **Mobile companion** - (Future) iOS/Android companion app
-
-### Feature Gap Summary
-- **Core features**: ~95% parity with cmux
-- **UI features**: ~90% parity with cmux
-- **Advanced features**: ~80% parity with cmux
-
-**Overall**: ~95% feature parity achieved
-
-## API Surface (C Core)
-
-### lmux_app
-- `lmux_app_new(socket_path)` - Create app instance
-- `lmux_app_run(app)` - Blocking run loop
-- `lmux_app_tick(app)` - Event tick for GTK integration
-
-### lmux_workspace
-- `lmux_workspace_create(app, title)` - Create workspace
-- `lmux_workspace_close(app, ws)` - Close workspace
-- `lmux_workspace_get_info(ws, &info)` - Get metadata
-
-### lmux_surface (tabs)
-- `lmux_surface_create(ws, title)` - Create tab
-- `lmux_surface_close(ws, s)` - Close tab
-
-### lmux_pane (splits)
-- `lmux_pane_split(ws, s, dir, command)` - Split pane
-- `lmux_pane_send_keys(p, keys)` - Send keystrokes
-- `lmux_browser_open_url(p, url)` - Open URL in browser pane
-
-## Socket Protocol
+## Commands and the wire protocol
 
 ```json
-// Request
-{"cmd": "workspace.list", "args": {}}
-
-// Response
-{"ok": true, "result": [{"id": "1", "title": "Shell", "cwd": "/home/user"}]}
+{"cmd": "workspace.create", "args": {"title": "api"}}
+{"ok": true, "result": {"id": 2, "title": "api"}}
+{"ok": false, "error": {"code": "not_found", "message": "workspace not found"}}
 ```
 
-### Commands
-- `workspace.list` - List all workspaces
-- `workspace.create` - Create new workspace
-- `workspace.focus` - Focus workspace by ID
-- `surface.create` - Create tab in workspace
-- `surface.list` - List surfaces in workspace
-- `surface.split` - Split a pane (`pane_id`, `direction`)
-- `pane.attach` - Get a view pty for a pane (fd via SCM_RIGHTS)
-- `pane.close` - Close a pane
-- `events` - Stream events (`after_seq` to resume)
-- `config.get` - Get config value
-- `config.set` - Set config value
-- `agent.spawn` - Spawn agent process
-- `ssh.connect` - Connect to SSH host
-- `ssh.list` - List SSH sessions
-- `notification` - Show system notification
-- `browser.navigate` - Navigate browser panel
-- `browser.script` - Execute JavaScript in browser
-- `browser.import` - Import bookmarks from browsers
-- `config.save` - Save workspace config
-- `workspace.groups` - Workspace group management
-- `tiling.layout` - Set tiling layout
+- One request per connection, terminated by a newline.
+- `lmux list-commands` (and `lmux <command> --help`) lists every command
+  from the table in `src/core/registry.c`. That table is descriptive: the
+  actual dispatch is still one long `strcmp` chain in `dispatch_command`
+  (`src/core/model.c`). Moving dispatch onto the table is planned.
+- tmux names (`split-window`, `send-keys`, `capture-pane`, ...) are aliases of
+  the same commands; `lmux tmux <cmd>` translates tmux argument syntax.
+- `lmux -C` speaks tmux control mode (`%begin`/`%end`, `%output`,
+  notifications), so tmux-aware tools can drive lmux.
+- `events` streams model changes (`workspace.created`, `pane.created`,
+  `pane.exited`, `notification.created`, ...) from a replay ring; pass
+  `after_seq` to resume.
+
+Inside a pane, `LMUX_SOCKET_PATH`, `LMUX_WORKSPACE_ID`, `LMUX_SURFACE_ID`
+and `LMUX_PANE_ID` are set, so `lmux send-keys`, `lmux read-screen` and
+`lmux surface.split` act on the calling pane by default.
 
 ## Terminal Ownership (daemon-owned panes)
 
@@ -172,132 +117,69 @@ shell while the daemon is reachable; it renders the daemon's panes.
 - **Offline fallback.** With no daemon (and autostart disabled or failed)
   the GUI falls back to local VTE shells with local ids.
 
-## Tiling Window Manager
+## Agents and notifications
 
-7 automatic layouts with keyboard shortcuts:
-- Grid (Ctrl+Alt+G) - Equal grid
-- Horizontal (Ctrl+Alt+H) - Side by side
-- Vertical (Ctrl+Alt+V) - Stacked
-- Monocle (Ctrl+Alt+M) - Active pane fullscreen
-- Tall (Ctrl+Alt+T) - Main on left, others stacked on right
-- Wide (Ctrl+Alt+W) - Main on top, others side by side below
-- Centered (Ctrl+Alt+C) - Main pane centered
+- `agent.spawn` starts an agent command in a new pane and tracks it;
+  `agent.hibernate` / `agent.resume` stop and restart it.
+- Agents signal through OSC 9/99/777 escape sequences or `lmux
+  notification.create`. The GUI sidebar marks a workspace as unread or
+  waiting from those notifications.
+- Not yet: a per-agent state (working / blocked / idle) and installing
+  hooks into the agents' own configs. `gui/hooks_setup.py` registers lmux
+  hooks but does not write `~/.claude/settings.json` or the other agents'
+  configs. Both are planned.
 
-## Agent Integration
+## Security boundary
 
-### Supported Agents
-- **claude-code** - Anthropic's CLI agent
-- **opencode** - OpenAI's CLI agent  
-- **Codex** - OpenAI's desktop agent
+The trust boundary is the Unix socket: mode 0600 and an SO_PEERCRED check
+that the peer has the daemon's UID. The GUI's lock screen (`gui/auth.py`)
+is a convenience, not a boundary. See [SECURITY.md](SECURITY.md).
 
-### Agent Hook Events
-- `session-start` - Agent session started
-- `prompt-submit` - User submitted prompt
-- `stop` - Agent process stopped
-- `tool_name` - Tool execution event
-- `error` - Agent error event
+## GUI
 
-## Build System
+`gui/main.py` builds the window: a workspace sidebar (`sidebar.py`), tabs and
+splits (`panes.py`, `tiling.py` with 7 layouts), VTE terminals attached to
+daemon panes (`terminal.py`), a command palette, a WebKit browser pane,
+notification rings and settings. `daemon_client.py` is the socket client and
+starts the daemon when none answers. Sidebar extensions (`extensions.py`)
+are Python modules; only bundled ones load without approval.
+
+Optional add-ons that are not part of the daemon live in `extensions/`
+(for example `extensions/feeds`, calendar and email feeds).
+
+## Source layout
+
+```
+include/            lmux.h (C API), lmux_json.h
+src/core/           daemon library (files listed in the diagram above)
+src/cli/main.c      CLI and `lmux daemon` entry point
+src/browser.c       daemon-side browser command stub (rendering is in the GUI)
+gui/                Python GTK3 GUI (gui/gtk4/: experimental GTK4 port)
+extensions/         optional add-ons, not installed by default
+web/                standalone web dashboard (`lmux web`)
+tests/              C unit tests (test_*.c), Python integration suite
+                    (test_integration.py), headless GUI tests
+scripts/            build / test / package scripts (Node)
+packaging/          .deb, AppImage and Flatpak recipes
+```
+
+## Building and testing
 
 ```bash
-pnpm build        # Build core, app, CLI
-pnpm dev          # Run in dev mode
-pnpm test         # Run tests
-pnpm package:deb  # Build Debian package
-pnpm package:appimage  # Build AppImage
+node scripts/build-core.mjs && node scripts/build-cli.mjs   # or: make build
+node scripts/test.mjs --unit          # C unit tests (add --sanitize for ASan/UBSan)
+python3 tests/test_integration.py     # integration suite against a real daemon
 ```
 
-## File Structure
+CI (`.github/workflows/ci.yml`) runs the build, the unit tests, the
+integration suite, the headless GUI tests, a sanitizer build and cppcheck on
+every pull request. Run integration suites one at a time: they share
+socket paths.
 
-```
-lmux/
-├── include/
-│   └── lmux.h              # C API header
-├── src/
-│   ├── cli/
-│   │   └── main.c          # CLI entry point
-│   └── core/
-│       ├── server.c        # Socket server
-│       ├── model.c         # Workspace model
-│       ├── config.c        # Config reader/writer
-│       └── osc.c           # OSC escape parser
-├── gui/
-│   ├── main.py             # GTK app
-│   ├── sidebar.py          # Workspace sidebar
-│   ├── terminal.py         # VTE terminal widget
-│   ├── panes.py            # Split pane management
-│   ├── tiling.py           # Tiling window manager (7 layouts)
-│   ├── shortcuts.py        # Customizable keyboard shortcuts
-│   ├── workspace_groups.py # Workspace groups
-│   ├── browser_api.py      # Browser scriptable API
-│   ├── browser_import.py   # Import from Chrome/Firefox/etc.
-│   ├── browser_find.py     # Ctrl+F in browser
-│   ├── localization.py     # EN/FR/DE localization
-│   ├── file_explorer.py    # File explorer with git status
-│   ├── hooks_setup.py      # Auto-install hooks for 15+ agents
-│   ├── notifications.py    # Notification rings, panel, badge, sounds
-│   ├── ssh_advanced.py     # SSH session management, browser routing
-│   ├── agent_sessions.py   # Agent session panels with hibernation
-│   ├── diff_viewer.py      # Unified diff viewer
-│   ├── workspace_colors.py # Workspace tab colors
-│   ├── session_index.py    # Searchable session list
-│   ├── custom_commands.py  # Config-defined custom commands
-│   ├── font_size.py        # Font size adjust shortcuts
-│   ├── session_reopen.py   # Reopen previous session
-│   ├── settings_ui.py      # Settings window with tabs
-│   ├── multiple_windows.py # Multiple window support
-│   ├── tmux_compat.py      # tmux compatibility layer
-│   ├── updater.py          # Auto-update system
-│   └── daemon_client.py    # Socket client
-├── scripts/                # Build scripts
-└── tests/                  # Test suite
-```
+## Related projects
 
-## Feature Parity with cmux
-
-lmux achieves **100% parity** with cmux features:
-
-| Feature | cmux | lmux |
-|---------|------|------|
-| SSH multiplexing | ✅ | ✅ |
-| SSH session management | ✅ | ✅ |
-| SSH browser routing | ✅ | ✅ |
-| Workspace management | ✅ | ✅ |
-| Split panes | ✅ | ✅ |
-| Equalize splits | ✅ | ✅ |
-| Flash focused panel | ✅ | ✅ |
-| Browser integration | ✅ | ✅ |
-| Browser find (Ctrl+F) | ✅ | ✅ |
-| Scriptable API | ✅ | ✅ |
-| Import bookmarks | ✅ | ✅ |
-| Auto-update | ✅ | ✅ |
-| Customizable shortcuts | ✅ | ✅ |
-| Workspace groups | ✅ | ✅ |
-| Workspace tab colors | ✅ | ✅ |
-| Tiling layouts | ✅ | ✅ |
-| Notification rings | ✅ | ✅ |
-| Notification panel | ✅ | ✅ |
-| Notification badge | ✅ | ✅ |
-| Notification sounds | ✅ | ✅ |
-| Agent session panels | ✅ | ✅ |
-| Agent hibernation | ✅ | ✅ |
-| Diff viewer | ✅ | ✅ |
-| Session index | ✅ | ✅ |
-| Custom commands | ✅ | ✅ |
-| Font size adjust | ✅ | ✅ |
-| Reopen session | ✅ | ✅ |
-| Settings UI | ✅ | ✅ |
-| Multiple windows | ✅ | ✅ |
-| tmux compatibility | ✅ | ✅ |
-| Hooks setup (15+ agents) | ✅ | ✅ |
-| File explorer | ❌ | ✅ (lmux advantage) |
-| File explorer search | ❌ | ✅ (lmux advantage) |
-| Localization | ❌ | ✅ (lmux advantage) |
-| Headless daemon | ❌ | ✅ (lmux advantage) |
-| Web dashboard | ❌ | ✅ (lmux advantage) |
-| Native Linux | ❌ | ✅ (lmux advantage) |
-| VPN integration | ❌ | ✅ (lmux advantage) |
-| Phone companion | ❌ | ✅ (lmux advantage) |
-| Extensions plugin | ❌ | ✅ (lmux advantage) |
-| Auto-naming engine | ❌ | ✅ (lmux advantage) |
-| Canvas 2D layout | ❌ | ✅ (lmux advantage) |
+lmux owes ideas to [cmux](https://github.com/manaflow-ai/cmux), where it
+started; [herdr](https://github.com/ogulcancelik/herdr), whose per-pane agent
+states and agents-drive-the-multiplexer socket API inspire lmux's planned
+agent runtime; and [tmux](https://github.com/tmux/tmux), whose control mode
+lmux implements.
