@@ -146,10 +146,15 @@ shell while the daemon is reachable; it renders the daemon's panes.
   the previous state. When the pane's process exits, a reporting agent
   becomes done (exit 0) or failed. `agent.states` lists agents with counts
   per state, and `lmux agent wait <state>` blocks until one gets there.
-- Not yet: installing those hooks into each agent's own config (Claude
-  Code, Codex, OpenCode, Gemini, pi) and a heuristic fallback for agents
-  without hooks. `gui/hooks_setup.py` registers lmux hooks but does not
-  write the agents' configs. Both are the rest of Phase 2.
+- **Hook installer.** `lmux agent-hooks install [AGENT...]` runs
+  `gui/agent_integrations.py`, which writes those hooks into each agent's own
+  config: `~/.claude/settings.json`, `~/.codex/hooks.json` (`$CODEX_HOME`)
+  and `~/.gemini/settings.json`. It shows a diff, backs the file up next to
+  itself, writes atomically, and `uninstall` removes only lmux's entries.
+  The hook command is a no-op outside an lmux pane and always exits 0 with
+  no output. Codex runs new hooks only once the user trusts them in Codex.
+- Not yet: OpenCode and pi (plugin files, not JSON hooks) and a heuristic
+  fallback for agents without hooks. Both are the rest of Phase 2.
 
 ## Security boundary
 

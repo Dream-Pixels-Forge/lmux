@@ -115,12 +115,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lmux agent wait <state> [--pane N] [--timeout S]` returns as soon as an
   agent reaches it (exit 124 on timeout).
 - `lmux agent <sub>` now works as well as `lmux agent.<sub>`.
+- `lmux agent-hooks status|diff|install|uninstall [claude|codex|gemini]`
+  installs lmux's state hooks into Claude Code (`~/.claude/settings.json`),
+  Codex (`~/.codex/hooks.json`) and Gemini CLI (`~/.gemini/settings.json`).
+  It prints a diff, asks before writing (or `--yes`), backs up the file,
+  keeps everything else in it, and `uninstall` removes only lmux's entries.
+  The hooks do nothing outside an lmux pane. Codex asks you to trust new
+  hooks before it runs them.
 - `src/core/json.c` / `include/lmux_json.h`: the shared JSON field helpers
   used by the dispatcher, server and config loader.
 - `tests/test_json_fuzz.c`: regressions plus fuzzing of the JSON layer and
   dispatcher, asserting every response and event stays valid JSON.
 
 ### Removed
+
+- `gui/hooks_setup.py`: it wrote `lmux agent.spawn` commands into lmux's
+  own hook table instead of the agents' configs, so no agent ever ran them.
+  `lmux agent-hooks` replaces it.
 - Commands that reported success without doing anything. They now fail with
   error code `removed` (one release), then become unknown commands:
   - `weather.*` returned temperatures made up from a hash of the place name.

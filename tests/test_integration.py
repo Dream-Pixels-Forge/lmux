@@ -2289,8 +2289,8 @@ class TestAdvertisedCommandsAreDispatchable(unittest.TestCase):
                              timeout=30).stdout
         advertised = sorted(set(re.findall(r"^\s{2}([a-z][a-z0-9_.-]+)", out,
                                            re.M)))
-        # agent.wait runs in the CLI (it polls agent.states), not the daemon.
-        advertised = [a for a in advertised if a not in ("lmux", "agent.wait")]
+        # agent.wait and agent-hooks run in the CLI, not the daemon.
+        advertised = [a for a in advertised if a not in ("lmux", "agent.wait", "agent-hooks")]
         self.assertGreater(len(advertised), 50, "help parsing looks broken")
 
         client, daemon, home = _isolated_client()
@@ -2603,12 +2603,11 @@ class TestNewCommandsWorkFromTheShell(unittest.TestCase):
 
 
 class TestHooksMultiTokenCommandForm(unittest.TestCase):
-    """`lmux hooks add <event> <script>` is the form gui/hooks_setup.py uses.
+    """`lmux hooks add <event> <script>` (space form) registers the hook.
 
     build_json_command() maps the bare word `hooks` to `hooks.list` via its
-    shorthand table, so the GUI's invocation used to return a list with exit 0.
-    hooks_setup.py checks returncode == 0 and therefore recorded the hook as
-    installed while nothing was registered.
+    shorthand table, so this form used to return a list with exit 0 while
+    nothing was registered. (The old gui/hooks_setup.py relied on it.)
     """
 
     def setUp(self):
@@ -2641,7 +2640,7 @@ class TestHooksMultiTokenCommandForm(unittest.TestCase):
         self.assertIn("stop", lst.stdout)
 
     def test_hooks_setup_exact_argv_shape_works(self):
-        """The precise call gui/hooks_setup.py:329 makes."""
+        """The argv shape the old gui/hooks_setup.py used."""
         cli = Path(__file__).parent.parent / "build" / "lmux"
         result = subprocess.run(
             [str(cli), "--socket", self.sock, "hooks", "add",
@@ -7697,6 +7696,62 @@ class TestAgentState(unittest.TestCase):
             self.assertIn("3", d["reason"])
         finally:
             tap.close()
+
+
+class TestAgentHooksEndToEnd(unittest.TestCase):
+    """`lmux agent-hooks install`, then an agent firing those hooks in a pane.
+
+    tests/fake_agent.py stands in for each agent: it reads the hooks the
+    installer wrote and runs them as the real agent does (sh -c, JSON on
+    stdin). The daemon must see the session's states in order.
+    """
+
+    EXPECTED = ["idle", "working", "blocked", "working", "idle", "done"]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+        cls.sock = _daemon.socket_path
+
+    def _run(self, agent):
+        home = Path(tempfile.mkdtemp(prefix=f"lmux-hooks-{agent}-"))
+        tap = _EventTap(self.sock)
+        try:
+            env = dict(os.environ, HOME=str(home))
+            env.pop("CODEX_HOME", None)
+            r = subprocess.run([str(_LMUX_BIN), "agent-hooks", "install", agent, "--yes"],
+                               env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            fake = _REPO_ROOT / "tests" / "fake_agent.py"
+            ws = int(self.c.workspace_create(_unique(f"hooks-{agent}"))["id"])
+            cmd = (f"env HOME={shlex.quote(str(home))} {shlex.quote(sys.executable)} "
+                   f"{shlex.quote(str(fake))} {agent} --pause 0.25")
+            pane = self.c.assert_ok("surface.split", {"workspace_id": str(ws), "direction": "v",
+                                                      "command": cmd})["id"]
+            done = tap.wait_for("agent.state",
+                                lambda d: d.get("pane_id") == pane and d.get("state") == "done",
+                                timeout=20)
+            self.assertIsNotNone(done, f"{agent}: never reached done")
+            with tap._lock:
+                states = [e["data"]["state"] for e in tap.events
+                          if e.get("name") == "agent.state" and e["data"].get("pane_id") == pane]
+            seq = [s for i, s in enumerate(states) if i == 0 or s != states[i - 1]]
+            self.assertEqual(seq, self.EXPECTED, f"{agent}: {states}")
+            final = self.c.assert_ok("agent.states", {"pane_id": str(pane)})["agents"][0]
+            self.assertEqual(final["agent"], agent)
+            self.assertEqual(final["session_id"], "fake-session-1")
+        finally:
+            tap.close()
+            shutil.rmtree(home, ignore_errors=True)
+
+    def test_claude_code(self):
+        self._run("claude")
+
+    def test_codex(self):
+        self._run("codex")
+
+    def test_gemini(self):
+        self._run("gemini")
 
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never

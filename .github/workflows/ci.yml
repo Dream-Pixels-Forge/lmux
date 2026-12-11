@@ -87,6 +87,7 @@ jobs:
         run: |
           python3 tests/test_shortcuts.py
           python3 tests/test_daemon_autostart.py
+          python3 tests/test_agent_integrations.py
 
   sanitizers:
     runs-on: ubuntu-latest

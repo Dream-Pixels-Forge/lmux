@@ -32,7 +32,6 @@ from file_explorer import FileExplorer
 from tiling import TilingManager, TilingPanel, TilingLayout
 
 # New feature imports for cmux parity
-from hooks_setup import HooksSetup
 from notifications import NotificationManager, NotificationPanel, NotificationBadge
 from ssh_advanced import SSHSessionManager, SSHBrowserRouter, create_ssh_session_panel
 from agent_sessions import AgentSessionManager, AgentSessionPanel
@@ -670,8 +669,6 @@ class LmuxWindow(Gtk.Window):
             self._register_default_hooks()
 
         # ── New feature managers for cmux parity ──────────
-        # Hooks setup for 15+ agents
-        self._hooks_setup = HooksSetup()
         # Notification system
         self._notification_manager = NotificationManager()
         self._notification_badge = NotificationBadge()
