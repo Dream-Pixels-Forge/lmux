@@ -554,6 +554,10 @@ class LmuxWindow(Gtk.Window):
         .workspace-header { background: #333; color: #ddd; font-size: 12px; }
         .unread-indicator { color: #ffa500; font-weight: bold; }
         .waiting-indicator { color: #ff4444; font-weight: bold; }
+        .agent-failed { color: #ff4444; font-weight: bold; }
+        .agent-working { color: #4a9eff; font-weight: bold; }
+        .agent-idle { color: #9aa0a6; }
+        .agent-done { color: #3fb950; }
         .notify-preview { color: #e0a040; font-size: 11px; font-style: italic; }
         .reconnect-bar { background: #800; color: #fff; font-weight: bold; }
         """
@@ -1087,8 +1091,10 @@ class LmuxWindow(Gtk.Window):
                 # Mirror daemon layout changes (incl. ones made from the CLI)
                 if name.startswith("surface.") or name.startswith("pane."):
                     GLib.idle_add(self._route_daemon_event, name, data)
-                # Refresh sidebar on workspace/surface/pane/notification changes
-                if "workspace" in name or "surface" in name or "pane" in name or "notification" in name:
+                # Refresh sidebar on workspace/surface/pane/notification and
+                # agent state changes (the marker follows the agent's state).
+                if ("workspace" in name or "surface" in name or "pane" in name
+                        or "notification" in name or name == "agent.state"):
                     GLib.idle_add(
                         lambda: (self._sidebar.refresh(), GLib.SOURCE_REMOVE)[1]
                     )

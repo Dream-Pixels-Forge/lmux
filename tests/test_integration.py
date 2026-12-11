@@ -7889,6 +7889,73 @@ class TestAgentFallback(unittest.TestCase):
         finally:
             tap.close()
 
+
+class TestWorkspaceAgentHeadline(unittest.TestCase):
+    """workspace.list's "agent": the pane that most needs the user."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+
+    def _ws(self):
+        ws = int(self.c.workspace_create(_unique("headline-ws"))["id"])
+        first = self.c.assert_ok("pane.list", {"workspace_id": str(ws)})["panes"][0]["id"]
+        return ws, first
+
+    def _split(self, ws):
+        return self.c.assert_ok("surface.split", {"workspace_id": str(ws), "direction": "v",
+                                                  "command": "/bin/sh"})["id"]
+
+    def _row(self, ws):
+        return next(w for w in self.c.assert_ok("workspace.list")["workspaces"] if w["id"] == ws)
+
+    def _report(self, pane, state, **kw):
+        self.c.assert_ok("agent.report", {"pane_id": str(pane), "state": state,
+                                          **{k: str(v) for k, v in kw.items()}})
+
+    def test_no_agent_is_null(self):
+        ws, _ = self._ws()
+        self.assertIsNone(self._row(ws)["agent"])
+
+    def test_blocked_outranks_working_and_counts_add_up(self):
+        ws, a = self._ws()
+        b = self._split(ws)
+        c = self._split(ws)
+        self._report(a, "working", agent="codex")
+        self._report(b, "blocked", agent="claude", reason="Bash: make deploy")
+        self._report(c, "idle", agent="pi")
+        head = self._row(ws)["agent"]
+        self.assertEqual((head["pane_id"], head["state"], head["agent"]), (b, "blocked", "claude"))
+        self.assertEqual(head["reason"], "Bash: make deploy")
+        self.assertEqual({k: v for k, v in head["counts"].items() if v},
+                         {"working": 1, "blocked": 1, "idle": 1})
+        self._report(b, "working")
+        self.assertEqual(self._row(ws)["agent"]["state"], "working")
+
+    def test_longest_blocked_wins_a_tie(self):
+        ws, a = self._ws()
+        b = self._split(ws)
+        self._report(a, "blocked", agent="first")
+        time.sleep(0.05)
+        self._report(b, "blocked", agent="second")
+        self.assertEqual(self._row(ws)["agent"]["pane_id"], a)
+
+    def test_opening_the_workspace_keeps_a_blocked_agent(self):
+        """Backlog bug: the waiting marker cleared on open while still blocked.
+        Opening marks the notifications read (as gui/main.py does); the
+        agent headline must still say blocked."""
+        ws, pane = self._ws()
+        self._report(pane, "blocked", agent="claude", reason="needs permission")
+        self.c.assert_ok("notification.create", {"text": "Claude needs your permission",
+                                                 "waiting": True, "pane_id": str(pane)})
+        self.assertTrue(self._row(ws)["waiting"])
+        self.c.assert_ok("notification.mark_read", {"workspace_id": str(ws)})
+        row = self._row(ws)
+        self.assertFalse(row["waiting"])
+        self.assertEqual(row["agent"]["state"], "blocked")
+        self._report(pane, "working")
+        self.assertEqual(self._row(ws)["agent"]["state"], "working")
+
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never
     # unlink a socket that still answers, it may belong to a live runner.

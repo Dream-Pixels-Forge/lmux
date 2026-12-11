@@ -61,10 +61,12 @@ int cmd_workspace_list(lmux_cmd_ctx *c) {
             RESULT_GROW;
             char _te[512], _ce[1024], _be[256], _le[1024];
             if (i > 0) RESULT_APPENDF( ",");
-            /* unread/waiting/last_notify feed the sidebar's attention dot. */
+            /* unread/waiting/last_notify feed the sidebar's attention dot;
+             * "agent" is the agent pane that most needs the user (blocked
+             * first), which the sidebar shows over the notification flags. */
             RESULT_APPENDF(
                 "{\"id\":%u,\"title\":\"%s\",\"cwd\":\"%s\",\"git_branch\":\"%s\","
-                "\"unread\":%s,\"waiting\":%s,\"last_notify\":\"%s\"}",
+                "\"unread\":%s,\"waiting\":%s,\"last_notify\":\"%s\",",
                 ws->id,
                 json_escape_str(_te, sizeof _te, ws->title),
                 json_escape_str(_ce, sizeof _ce, ws->cwd),
@@ -72,6 +74,22 @@ int cmd_workspace_list(lmux_cmd_ctx *c) {
                 ws->unread ? "true" : "false",
                 ws->waiting ? "true" : "false",
                 json_escape_str(_le, sizeof _le, ws->last_notify));
+            int counts[LMUX_AGENT__COUNT];
+            lmux_pane *ap = workspace_agent_headline(ws, counts);
+            if (ap) {
+                RESULT_APPENDF(
+                    "\"agent\":{\"pane_id\":%u,\"agent\":\"%s\",\"state\":\"%s\","
+                    "\"reason\":\"%s\",\"since_ms\":%ld,\"counts\":{",
+                    ap->id, JESC(ap->agent_name),
+                    lmux_agent_state_name((lmux_agent_state)ap->agent_state),
+                    JESC(ap->agent_reason), ap->agent_since_ms);
+                for (int k = 1; k < LMUX_AGENT__COUNT; k++)
+                    RESULT_APPENDF("%s\"%s\":%d", k > 1 ? "," : "",
+                                   lmux_agent_state_name((lmux_agent_state)k), counts[k]);
+                RESULT_APPENDF("}}}");
+            } else {
+                RESULT_APPENDF("\"agent\":null}");
+            }
         }
         RESULT_APPENDF( "]}}");
         goto done;
