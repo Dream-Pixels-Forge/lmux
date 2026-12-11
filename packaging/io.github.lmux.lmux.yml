@@ -82,6 +82,18 @@ modules:
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
+        -c src/core/util.c -o util.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
+        -c src/core/log.c -o log.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
+        -c src/core/events.c -o events.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
         -c src/core/pane.c -o pane.o
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
@@ -91,6 +103,18 @@ modules:
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
         -c src/core/buffer.c -o buffer.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
+        -c src/core/notify.c -o notify.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
+        -c src/core/snapshot.c -o snapshot.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
+        -c src/core/extras.c -o extras.o
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
@@ -107,6 +131,10 @@ modules:
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
         -c src/core/cmd_hooks.c -o cmd_hooks.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
+        -c src/core/cmd_app.c -o cmd_app.o
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
@@ -139,7 +167,7 @@ modules:
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
         -c src/core/json.c -o json.o
-      - ar rcs liblmux_core.a json.o model.o pane.o hooks.o buffer.o dispatch.o cmd_workspace.o cmd_pane.o cmd_hooks.o osc.o server.o config.o http_server.o control.o format.o registry.o
+      - ar rcs liblmux_core.a json.o model.o util.o log.o events.o pane.o hooks.o buffer.o notify.o snapshot.o extras.o dispatch.o cmd_workspace.o cmd_pane.o cmd_hooks.o cmd_app.o osc.o server.o config.o http_server.o control.o format.o registry.o
       - >
         gcc -std=c17 -Wall -Wextra -O2 -DNDEBUG
         -Iinclude
