@@ -2289,8 +2289,9 @@ class TestAdvertisedCommandsAreDispatchable(unittest.TestCase):
                              timeout=30).stdout
         advertised = sorted(set(re.findall(r"^\s{2}([a-z][a-z0-9_.-]+)", out,
                                            re.M)))
-        # agent.wait and agent-hooks run in the CLI, not the daemon.
-        advertised = [a for a in advertised if a not in ("lmux", "agent.wait", "agent-hooks")]
+        # agent.wait, agent-hooks and `task <sub>` run in the CLI, not the daemon.
+        advertised = [a for a in advertised
+                      if a not in ("lmux", "agent.wait", "agent-hooks", "task")]
         self.assertGreater(len(advertised), 50, "help parsing looks broken")
 
         client, daemon, home = _isolated_client()
@@ -8173,6 +8174,180 @@ class TestTasks(unittest.TestCase):
             self.assertEqual(row["cwd"], str(wt))
         finally:
             _shutdown_isolated(daemon, home)
+
+
+class TestTaskCli(unittest.TestCase):
+    """`lmux task new/list/archive/rm/doctor` against a private daemon."""
+
+    def setUp(self):
+        self.client, self.daemon, self.home = _isolated_client()
+        self.addCleanup(_shutdown_isolated, self.daemon, self.home)
+        self.repo = _make_repo("main")
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        self.data = Path(tempfile.mkdtemp(prefix="lmux-task-data-")).resolve()
+        self.addCleanup(shutil.rmtree, self.data, True)
+
+    def task(self, *args, cwd=None, check=True):
+        env = dict(os.environ, LMUX_SOCKET_PATH=self.daemon.socket_path,
+                   XDG_DATA_HOME=str(self.data))
+        env.pop("LMUX_PANE_ID", None)
+        r = subprocess.run([str(_LMUX_BIN), "task", *args], cwd=cwd or self.repo, env=env,
+                           capture_output=True, text=True, timeout=60)
+        if check:
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def new(self, name, command="exec sleep 60", **kw):
+        args = ["new", "--name", name, "--command", command, "--json"]
+        for k, v in kw.items():
+            args += [f"--{k}", v]
+        return json.loads(self.task(*args).stdout)
+
+    def worktree_list(self):
+        out = _git("worktree", "list", "--porcelain", cwd=self.repo)
+        return [l[9:] for l in out.splitlines() if l.startswith("worktree ")]
+
+    def test_new_creates_branch_worktree_and_workspace(self):
+        sub = self.repo / "pkg"
+        sub.mkdir()
+        t = self.new("first", title="First task")
+        root = Path(t["root"])
+        self.assertTrue(str(root).startswith(str(self.data / "lmux" / "worktrees")), root)
+        self.assertEqual(t["branch"], "lmux/first")
+        self.assertEqual(t["base"], "main")
+        self.assertEqual(_git("rev-parse", "--abbrev-ref", "HEAD", cwd=root), "lmux/first")
+        self.assertEqual(t["repo"], str(self.repo))
+        ws = next(w for w in self.client.assert_ok("workspace.list")["workspaces"]
+                  if w["id"] == t["workspace_id"])
+        self.assertEqual((ws["title"], ws["cwd"]), ("First task", str(root)))
+        # From inside the repo's subdirectory, or from inside the worktree:
+        # the repository is the same main checkout.
+        t2 = json.loads(self.task("new", "--name", "second", "--command", "true", "--json",
+                                  cwd=sub).stdout)
+        self.assertEqual(t2["repo"], str(self.repo))
+        t3 = json.loads(self.task("new", "--name", "third", "--command", "true", "--json",
+                                  cwd=root).stdout)
+        self.assertEqual(t3["repo"], str(self.repo))
+
+    def test_names_come_from_the_prompt(self):
+        r = json.loads(self.task("new", "Fix the LOGIN redirect!", "--command", "true",
+                                 "--json").stdout)
+        self.assertRegex(r["name"], r"^fix-the-login-redirect-[0-9a-f]{4}$")
+
+    def test_agent_command_gets_the_prompt_and_keeps_a_shell(self):
+        bindir = Path(tempfile.mkdtemp(prefix="lmux-fakebin-")).resolve()
+        self.addCleanup(shutil.rmtree, bindir, True)
+        marker = bindir / "argv.txt"
+        fake = bindir / "fakeagent"
+        fake.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(marker))}\n")
+        fake.chmod(0o755)
+        r = self.task("new", "--name", "agented", "--agent", str(fake), "--json",
+                      "review the auth module")
+        t = json.loads(r.stdout)
+        deadline = time.time() + 5
+        while time.time() < deadline and not marker.exists():
+            time.sleep(0.1)
+        self.assertEqual(marker.read_text().strip(), "review the auth module")
+        time.sleep(0.5)
+        panes = self.client.assert_ok("pane.list", {"workspace_id": str(t["workspace_id"])})["panes"]
+        self.assertIs(panes[0]["exited"], False, "the pane should keep a shell after the agent")
+
+    def test_refusals_leave_nothing_behind(self):
+        self.new("dup")
+        r = self.task("new", "--name", "dup", "--command", "true", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("exists", r.stderr)
+        r = self.task("new", "--name", "Bad Name", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        outside = Path(tempfile.mkdtemp(prefix="lmux-notgit-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        r = self.task("new", "--name", "x", cwd=outside, check=False)
+        self.assertIn("not inside a git repository", r.stderr)
+        self.assertEqual(len(self.worktree_list()), 2)  # main + dup
+
+    def test_archive_keeps_the_branch_and_refuses_changes(self):
+        t = self.new("arch")
+        root = Path(t["root"])
+        (root / "new.txt").write_text("x")
+        r = self.task("archive", "arch", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("uncommitted", r.stderr)
+        self.assertTrue(root.exists())
+        _git("add", "new.txt", cwd=root)
+        _git("commit", "-qm", "work", cwd=root)
+        r = self.task("archive", "arch")
+        self.assertIn("kept branch lmux/arch", r.stdout)
+        self.assertFalse(root.exists())
+        self.assertIn("lmux/arch", _git("branch", "--list", "lmux/arch", cwd=self.repo))
+        self.assertEqual(self.client.send("task.get", {"name": "arch"})["error"]["code"],
+                         "not_found")
+
+    def test_rm_deletes_a_merged_branch_and_keeps_an_unmerged_one(self):
+        self.new("merged")
+        r = self.task("rm", "merged")
+        self.assertIn("deleted branch lmux/merged", r.stdout)
+        t = self.new("unmerged")
+        _git("commit", "-q", "--allow-empty", "-m", "w", cwd=t["root"])
+        r = self.task("rm", "unmerged")
+        self.assertIn("kept branch lmux/unmerged", r.stdout)
+        self.assertEqual(self.worktree_list(), [str(self.repo)])
+
+    def test_doctor_finds_and_fixes_orphans_and_missing_worktrees(self):
+        orphan = self.new("orphan")
+        self.client.assert_ok("task.remove", {"name": "orphan"})   # git still has it
+        gone = self.new("gone")
+        shutil.rmtree(gone["root"])                                # task without worktree
+        r = self.task("doctor", "--json", check=False)
+        self.assertEqual(r.returncode, 1)
+        rep = json.loads(r.stdout)
+        self.assertEqual([o["path"] for o in rep["orphaned_worktrees"]], [orphan["root"]])
+        self.assertEqual(rep["tasks_missing_worktree"], ["gone"])
+        self.task("doctor", "--fix")
+        self.assertEqual(self.task("doctor").returncode, 0)
+        self.assertEqual(self.worktree_list(), [str(self.repo)])
+        self.assertEqual(self.client.assert_ok("task.list")["tasks"], [])
+
+    def test_doctor_keeps_a_changed_orphan_without_force(self):
+        o = self.new("changed")
+        self.client.assert_ok("task.remove", {"name": "changed"})
+        (Path(o["root"]) / "wip.txt").write_text("unsaved")
+        r = self.task("doctor", "--fix", check=False)
+        self.assertIn("kept", r.stdout)
+        self.assertTrue(Path(o["root"], "wip.txt").exists())
+
+    def test_three_parallel_tasks_do_not_collide_and_cleanup_is_complete(self):
+        """Phase 3 done gate."""
+        script = ("for i in $(seq 15); do echo {n}-$i >> work.txt; git add work.txt; "
+                  "git -c user.name=t -c user.email=t@example.invalid commit -qm {n}-$i; "
+                  "done; touch .finished; exec sleep 60")
+        tasks = [self.new(n, command=script.format(n=n)) for n in ("alpha", "beta", "gamma")]
+        deadline = time.time() + 60
+        while time.time() < deadline and not all(
+                Path(t["root"], ".finished").exists() for t in tasks):
+            time.sleep(0.2)
+        for t in tasks:
+            root, n = Path(t["root"]), t["name"]
+            self.assertTrue((root / ".finished").exists(), f"{n} did not finish")
+            lines = (root / "work.txt").read_text().split()
+            self.assertEqual(lines, [f"{n}-{i}" for i in range(1, 16)], n)
+            log = _git("log", "--format=%s", f"main..lmux/{n}", cwd=self.repo).split()
+            self.assertEqual(len(log), 15, n)
+            self.assertTrue(all(x.startswith(n + "-") for x in log), n)
+        self.assertFalse((self.repo / "work.txt").exists())
+        self.assertEqual(_git("status", "--porcelain", cwd=self.repo), "")
+        self.assertEqual(len(_git("log", "--format=%H", "main", cwd=self.repo).split()), 1)
+        listed = json.loads(self.task("list", "--json").stdout)
+        self.assertEqual(sorted((r["name"], r["ahead"]) for r in listed),
+                         [("alpha", 15), ("beta", 15), ("gamma", 15)])
+        for t in tasks:
+            (Path(t["root"]) / ".finished").unlink()
+            self.task("rm", t["name"], "--force")
+        self.assertEqual(self.task("doctor").returncode, 0)
+        self.assertEqual(self.worktree_list(), [str(self.repo)])
+        wtdir = next((self.data / "lmux" / "worktrees").iterdir())
+        self.assertEqual(list(wtdir.iterdir()), [])
+        self.assertEqual(self.client.assert_ok("task.list")["tasks"], [])
+        self.assertEqual(_git("branch", "--list", "lmux/*", cwd=self.repo), "")
 
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never

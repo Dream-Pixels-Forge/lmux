@@ -158,6 +158,7 @@ make install-deb
 | **Agent hibernation** | Auto-hibernate after 300s idle; `agent.hibernate`, `agent.resume`, `agent.list` |
 | **Agent state** | Hooks report working / blocked / idle / done / failed per pane; `agent.report`, `agent.states`, `lmux agent wait blocked`, `agent.state` events |
 | **Agent hooks** | `lmux agent-hooks install` adds state hooks to Claude Code, Codex, Gemini CLI, OpenCode and pi (diff first, backup, `uninstall`) |
+| **Tasks** | `lmux task new "…" --agent claude`: a branch, a worktree and a workspace per task, so agents work in parallel without collisions; `task list`, `archive`, `rm`, `doctor` |
 
 ### Productivity
 
