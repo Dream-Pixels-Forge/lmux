@@ -46,8 +46,10 @@ const CFLAGS = [
 const sources = [
     join(ROOT, "src", "core", "json.c"),
     join(ROOT, "src", "core", "model.c"),
+    join(ROOT, "src", "core", "pane.c"),
     join(ROOT, "src", "core", "dispatch.c"),
     join(ROOT, "src", "core", "cmd_workspace.c"),
+    join(ROOT, "src", "core", "cmd_pane.c"),
     join(ROOT, "src", "core", "http_server.c"),
     join(ROOT, "src", "core", "osc.c"),
     join(ROOT, "src", "core", "server.c"),
