@@ -78,7 +78,16 @@ counts. `task archive` removes the worktree and keeps the branch; `task
 rm` also deletes the branch if it is merged (or with `--force`). Both
 close the workspace first and refuse uncommitted changes. `task doctor
 [--fix]` finds worktrees git still has but no task owns, tasks whose
-worktree is gone, and stray directories. Windows, session groups, paste buffers, hooks, feed panels and
+worktree is gone, and stray directories.
+
+Reviewing a task: `task diff` shows its changes against the merge base
+with its base branch, uncommitted work included (`--pane` opens that in a
+pane of the task's workspace); `task commit -m` commits everything in the
+worktree; `task push` and `task pr` push the branch and open a pull
+request with `gh pr create --base <base> --head <branch>`. Inside a task's
+worktree the name can be omitted.
+
+Windows, session groups, paste buffers, hooks, feed panels and
 notifications hang off the same `lmux_app` state. One `pthread_rwlock_t`
 guards the model; read-only commands take the read lock.
 

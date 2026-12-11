@@ -122,6 +122,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- Reviewing a task: `lmux task diff` (changes since its base, uncommitted
+  included; `--stat`, `--pane`), `task commit -m`, `task push`, `task pr`
+  (push, then `gh pr create`; refuses uncommitted work) and `task open`.
+  Inside a task's worktree the task name can be left out.
 - `lmux task`: run several agents on one repository without collisions.
   `lmux task new "fix the login redirect" --agent claude` creates branch
   `lmux/<name>` and a worktree outside the repository
