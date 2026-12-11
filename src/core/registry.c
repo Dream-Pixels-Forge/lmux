@@ -146,7 +146,8 @@ static const lmux_cmd_entry lmux_cmd_table[] = {
     { "health.live",              "Check if the daemon is alive", "Usage: health.live\nChecks if the daemon is alive." },
     { "health.ready",             "Check if the daemon is ready", "Usage: health.ready\nChecks if the daemon is ready." },
     { "metrics",                  "Show server metrics", "Usage: metrics\nShows server metrics." },
-    { "logs",                     "Show recent daemon logs", "Usage: logs [level] [--follow] [--limit N]\nShows recent daemon logs.\nArguments:\n  [level]     Log level (debug|info|warn|error, optional, defaults to info)\n  --follow    Follow log output (optional)\n  --limit N   Limit number of lines (integer, optional)" },
+    { "logs",                     "Show recent daemon logs", "Usage: logs [level] [--follow] [--limit N]\nShows recent daemon logs.\nArguments:\n  [level]     Log level (debug|info|warn|error, optional, defaults to info)\n  --follow    Follow log output (needs the HTTP log server: lmux daemon --http-port N)\n  --limit N   Limit number of lines (integer, optional)" },
+    { "http.info",                "Show the HTTP log server's port and token", "Usage: http.info\nShows whether the optional HTTP log server is running, and its port, access token and URL.\nStart it with: lmux daemon --http-port N (or LMUX_HTTP_PORT=N).\nEvery request needs the token, as 'Authorization: Bearer <token>' or ?token=<token>." },
 
     /* Browser */
     { "browser.open",             "Open a URL in a browser pane", "Usage: browser.open <url>\nOpens a URL in a browser pane.\nArguments:\n  <url>  URL to open (string)" },

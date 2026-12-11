@@ -15,6 +15,8 @@
 #include <time.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <strings.h>
+#include <sys/random.h>
 
 /* Write the whole buffer, retrying short writes and EINTR. Returns 0 on
  * success, -1 once the peer is gone (callers just stop streaming). */
@@ -49,6 +51,7 @@ typedef struct {
     int client_fds[HTTP_MAX_CLIENTS];
     pthread_mutex_t clients_lock;
     int sse_count; /* concurrent /api/logs/stream holders, under clients_lock */
+    char token[65]; /* random per start; required on every request */
 } http_server_t;
 
 static http_server_t *g_http_server = NULL;
@@ -140,6 +143,90 @@ static void http_send_sse_event(int client_fd, const char *data) {
     http_write_all(client_fd, buf, pos);
 }
 
+/* ---- Request gate --------------------------------------------------
+ * The server is opt-in (lmux daemon --http-port N, or LMUX_HTTP_PORT) and
+ * every request must:
+ *   1. name a loopback host in its Host header. A web page cannot then
+ *      reach it through DNS rebinding (evil.example resolving to 127.0.0.1
+ *      still sends "Host: evil.example");
+ *   2. carry the per-start token, as "Authorization: Bearer <token>" or
+ *      "?token=<token>" (EventSource cannot set headers). Other local
+ *      users can connect to 127.0.0.1 but cannot learn the token: it is
+ *      only handed out over the owner-only Unix socket (http.info).
+ */
+
+/* Copy the value of header `name` (case-insensitive) into out. The
+ * request is NUL-terminated; headers end at the first empty line. */
+static bool http_header_value(const char *req, const char *name, char *out, size_t cap) {
+    size_t nlen = strlen(name);
+    const char *line = strstr(req, "\r\n");
+    while (line && line[2] && !(line[2] == '\r' && line[3] == '\n')) {
+        line += 2;
+        if (strncasecmp(line, name, nlen) == 0 && line[nlen] == ':') {
+            const char *v = line + nlen + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t n = 0;
+            while (v[n] && v[n] != '\r' && v[n] != '\n') n++;
+            while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t')) n--;
+            if (n >= cap) return false;
+            memcpy(out, v, n);
+            out[n] = '\0';
+            return true;
+        }
+        line = strstr(line, "\r\n");
+    }
+    return false;
+}
+
+static bool http_host_is_loopback(const char *host, int port) {
+    char want[3][64];
+    snprintf(want[0], sizeof want[0], "127.0.0.1:%d", port);
+    snprintf(want[1], sizeof want[1], "localhost:%d", port);
+    snprintf(want[2], sizeof want[2], "[::1]:%d", port);
+    for (int i = 0; i < 3; i++) {
+        if (strcasecmp(host, want[i]) == 0) return true;
+        /* The same host without ":port" (some clients omit it). */
+        size_t bare = (size_t)(strrchr(want[i], ':') - want[i]);
+        if (strlen(host) == bare && strncasecmp(host, want[i], bare) == 0) return true;
+    }
+    return false;
+}
+
+static bool http_token_equal(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    unsigned char diff = (unsigned char)(la != lb);
+    for (size_t i = 0; i < la && i < lb; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0 && la > 0;
+}
+
+/* 0 = allowed; otherwise the HTTP status to answer with. */
+static int http_check_request(const http_server_t *server, const char *req, const char *path) {
+    char host[256];
+    if (!http_header_value(req, "Host", host, sizeof host) ||
+        !http_host_is_loopback(host, server->port))
+        return 403;
+    char auth[256];
+    if (http_header_value(req, "Authorization", auth, sizeof auth) &&
+        strncasecmp(auth, "Bearer ", 7) == 0 &&
+        http_token_equal(auth + 7, server->token))
+        return 0;
+    const char *q = strchr(path, '?');
+    while (q) {
+        q++;
+        if (strncmp(q, "token=", 6) == 0) {
+            char given[128];
+            size_t n = strcspn(q + 6, "&");
+            if (n < sizeof given) {
+                memcpy(given, q + 6, n);
+                given[n] = '\0';
+                if (http_token_equal(given, server->token)) return 0;
+            }
+        }
+        q = strchr(q, '&');
+    }
+    return 401;
+}
+
 static void *http_client_thread(void *arg) {
     http_client_arg_t *carg = (http_client_arg_t *)arg;
     http_server_t *server = carg->server;
@@ -163,6 +250,19 @@ static void *http_client_thread(void *arg) {
     char method[16], path[256], version[16];
     if (sscanf(buffer, "%15s %255s %15s", method, path, version) != 3) {
         http_send_response(client_fd, 400, "text/plain", "Bad Request");
+        goto done;
+    }
+
+    int denied = http_check_request(server, buffer, path);
+    if (denied == 403) {
+        http_send_response(client_fd, 403, "text/plain",
+            "Forbidden: Host must be 127.0.0.1, localhost or [::1]");
+        goto done;
+    }
+    if (denied) {
+        http_send_response(client_fd, 401, "text/plain",
+            "Unauthorized: pass the token from `lmux http.info` as "
+            "'Authorization: Bearer <token>' or ?token=<token>");
         goto done;
     }
 
@@ -281,7 +381,7 @@ static void *http_client_thread(void *arg) {
     /* Handle other endpoints */
     else if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
         http_send_response(client_fd, 200, "text/html",
-            "<html><body><h1>lmux HTTP Server</h1><p>Try <a href=\"/api/logs/stream\">/api/logs/stream</a> for SSE log streaming.</p></body></html>");
+            "<html><body><h1>lmux HTTP log server</h1><p>Endpoints: /api/logs and /api/logs/stream (SSE). Each needs the token from <code>lmux http.info</code>.</p></body></html>");
     } else if (strncmp(path, "/api/logs", 9) == 0 && (path[9] == '\0' || path[9] == '?')) {
         extern http_server_t *g_http_server;
         if (!g_http_server || !g_http_server->app) {
@@ -467,6 +567,9 @@ done:
         if (g_http_server) {
             return -1; /* Already running */
         }
+        if (port <= 0 || port > 65535) {
+            return -1;
+        }
 
         http_server_t *server = calloc(1, sizeof(http_server_t));
         if (!server) {
@@ -475,6 +578,13 @@ done:
 
         server->app = app;
         server->port = port;
+        unsigned char raw[32];
+        if (getrandom(raw, sizeof raw, 0) != (ssize_t)sizeof raw) {
+            free(server);
+            return -1;   /* never serve with a guessable token */
+        }
+        for (size_t i = 0; i < sizeof raw; i++)
+            snprintf(server->token + 2 * i, 3, "%02x", raw[i]);
         server->running = true;
         server->listen_fd = -1;
         /* calloc() zeroes client_fds, but 0 is a valid fd number — the
@@ -600,5 +710,12 @@ done:
         g_http_server = NULL;
     }
 
-    int lmux_http_server_start(lmux_app *app, int port);
-    void lmux_http_server_stop(void);
+    int lmux_http_server_port(void)
+    {
+        return g_http_server ? g_http_server->port : 0;
+    }
+
+    const char *lmux_http_server_token(void)
+    {
+        return g_http_server ? g_http_server->token : NULL;
+    }
