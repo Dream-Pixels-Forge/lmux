@@ -54,7 +54,19 @@ daemon
 ```
 
 Panes record `split_from` / `split_dir`, so a client can rebuild the split
-tree. Windows, session groups, paste buffers, hooks, feed panels and
+tree. A pane starts in its workspace's directory. A workspace's `cwd` and
+`git_branch` follow its focused pane (read from `/proc/<pid>/cwd` and the
+repository's `HEAD` once a second, without forking; `workspace.updated` on
+change), except for a task, which stays on its worktree.
+
+**Tasks** (`src/core/task.c`) are workspaces bound to a git worktree and
+branch: `task.create` registers a worktree as a task, `task.list` /
+`task.get` report it with its live branch and agent state, and
+`task.remove` forgets it and closes its workspace. The name is the task's
+identity (workspace ids change on restore), and the task is saved with its
+workspace in the snapshot. The daemon never runs git for a task: creating
+and removing worktrees is the CLI's job, because a checkout can take
+seconds and dispatch holds the model lock. Windows, session groups, paste buffers, hooks, feed panels and
 notifications hang off the same `lmux_app` state. One `pthread_rwlock_t`
 guards the model; read-only commands take the read lock.
 

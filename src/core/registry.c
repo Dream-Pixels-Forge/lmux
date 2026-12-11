@@ -11,7 +11,7 @@
 
 static const lmux_cmd_entry lmux_cmd_table[] = {
     /* Workspaces */
-    { "workspace.create",         "Create a new workspace", "Usage: workspace.create <title>\nCreates a new workspace with the given title.\nArguments:\n  <title>  Workspace title (string)" },
+    { "workspace.create",         "Create a new workspace", "Usage: workspace.create <title> [--cwd DIR]\nCreates a new workspace with the given title.\nArguments:\n  <title>  Workspace title (string)\n  --cwd    Directory its panes start in (absolute)" },
     { "workspace.list",           "List all workspaces", "Usage: workspace.list\nLists all workspaces." },
     { "workspace.close",          "Close a workspace", "Usage: workspace.close <id>\nCloses the workspace with the given ID.\nArguments:\n  <id>  Workspace ID (integer)" },
     { "workspace.select",         "Focus a workspace", "Usage: workspace.select <id>\nFocuses the workspace with the given ID.\nArguments:\n  <id>  Workspace ID (integer)" },
@@ -199,6 +199,10 @@ static const lmux_cmd_entry lmux_cmd_table[] = {
     { "clipboard.clear",          "Clear clipboard history", "Usage: clipboard.clear\nClears clipboard history." },
 
     /* Templates */
+    { "task.create",              "Register a worktree as a task", "Usage: task.create --name N --root DIR [--repo DIR] [--branch B] [--base B] [--agent A] [--title T] [--command CMD]\nMakes a workspace rooted at the worktree whose first pane runs CMD. `lmux task new` creates the worktree and calls this." },
+    { "task.get",                 "Show one task", "Usage: task.get NAME" },
+    { "task.list",                "List tasks", "Usage: task.list [--repo DIR]\nEach task's worktree, branch (as checked out now), workspace and agent state." },
+    { "task.remove",              "Forget a task and close its workspace", "Usage: task.remove NAME [--keep-workspace]\nDoes not touch the worktree; `lmux task rm` removes it." },
     { "template.list",            "List templates", "Usage: template.list\nLists all templates." },
     { "template.create",          "Create a template", "Usage: template.create <name>\nCreates a new template.\nArguments:\n  <name>  Template name (string)" },
     { "template.save",            "Save a template", "Usage: template.save <name> <path>\nSaves a template to a file.\nArguments:\n  <name>  Template name (string)\n  <path>  File path (string)" },

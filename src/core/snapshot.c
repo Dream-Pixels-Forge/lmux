@@ -191,11 +191,26 @@ bool lmux_snapshot_save(const lmux_app *app, const char *path) {
         const lmux_workspace *ws = app->workspaces.items[i];
         if (i > 0) fprintf(f, ",\n");
         char _te[512], _ce[1024], _be[256];
-        fprintf(f, "{\"id\":%u,\"title\":\"%s\",\"cwd\":\"%s\",\"git_branch\":\"%s\",\"surfaces\":[\n",
+        fprintf(f, "{\"id\":%u,\"title\":\"%s\",\"cwd\":\"%s\",\"git_branch\":\"%s\",",
                 ws->id,
                 json_escape_str(_te, sizeof _te, ws->title),
                 json_escape_str(_ce, sizeof _ce, ws->cwd),
                 json_escape_str(_be, sizeof _be, ws->git_branch));
+        if (ws->task.on) {
+            /* Before "surfaces": the loader binds the task as it creates
+             * the workspace, so its panes restart in the worktree. */
+            char _tn[160], _tr[2100], _to[2100], _tb[300], _tbase[300], _ta[100];
+            fprintf(f, "\"task\":{\"name\":\"%s\",\"repo\":\"%s\",\"root\":\"%s\","
+                       "\"branch\":\"%s\",\"base\":\"%s\",\"agent\":\"%s\",\"created\":%u},",
+                    json_escape_str(_tn, sizeof _tn, ws->task.name),
+                    json_escape_str(_tr, sizeof _tr, ws->task.repo),
+                    json_escape_str(_to, sizeof _to, ws->task.root),
+                    json_escape_str(_tb, sizeof _tb, ws->task.branch),
+                    json_escape_str(_tbase, sizeof _tbase, ws->task.base),
+                    json_escape_str(_ta, sizeof _ta, ws->task.agent),
+                    ws->task.created);
+        }
+        fprintf(f, "\"surfaces\":[\n");
         for (size_t j = 0; j < ws->surfaces.len; j++) {
             const lmux_surface *s = ws->surfaces.items[j];
             if (j > 0) fprintf(f, ",\n");
@@ -437,6 +452,7 @@ static bool snap_load_panes(lmux_app *app, lmux_workspace *ws,
             } else if (strcmp(key, "id") == 0) {
                 unsigned id;
                 if (!snap_read_uint(r, &id)) return false;
+
             } else if (!snap_skip_value(r)) {
                 return false;
             }
@@ -528,6 +544,40 @@ static void snap_drop_eager_surfaces(lmux_app *app, lmux_workspace *ws) {
 
 /* Parse one workspace object, creating it when its "surfaces" key is reached
  * so the surfaces have a parent to attach to. */
+/* A workspace's "task" object (see lmux_snapshot_save). */
+static bool snap_load_task(snap_rd *r, lmux_workspace *tmp) {
+    if (!snap_eat(r, '{')) return false;
+    if (snap_eat(r, '}')) return true;
+    for (;;) {
+        char key[32] = {0};
+        if (!snap_read_string(r, key, sizeof key)) return false;
+        if (!snap_eat(r, ':')) return false;
+        bool ok;
+        if (strcmp(key, "name") == 0) ok = snap_read_string(r, tmp->task.name, sizeof tmp->task.name);
+        else if (strcmp(key, "repo") == 0) ok = snap_read_string(r, tmp->task.repo, sizeof tmp->task.repo);
+        else if (strcmp(key, "root") == 0) ok = snap_read_string(r, tmp->task.root, sizeof tmp->task.root);
+        else if (strcmp(key, "branch") == 0) ok = snap_read_string(r, tmp->task.branch, sizeof tmp->task.branch);
+        else if (strcmp(key, "base") == 0) ok = snap_read_string(r, tmp->task.base, sizeof tmp->task.base);
+        else if (strcmp(key, "agent") == 0) ok = snap_read_string(r, tmp->task.agent, sizeof tmp->task.agent);
+        else if (strcmp(key, "created") == 0) ok = snap_read_uint(r, &tmp->task.created);
+        else ok = snap_skip_value(r);
+        if (!ok) return false;
+        if (snap_eat(r, ',')) continue;
+        if (snap_eat(r, '}')) break;
+        return false;
+    }
+    tmp->task.on = tmp->task.name[0] && tmp->task.root[0];
+    return true;
+}
+
+/* Bind a loaded task to the workspace just created for it. */
+static void snap_apply_task(lmux_workspace *ws, const lmux_workspace *tmp) {
+    if (!tmp->task.on) return;
+    ws->task = tmp->task;
+    lmux_workspace_set_cwd(ws, tmp->task.root);
+    ws->cwd_fixed = true;
+}
+
 static bool snap_load_workspaces(lmux_app *app, snap_rd *r) {
     if (!snap_eat(r, '[')) return false;
     if (snap_eat(r, ']')) return true;
@@ -536,6 +586,8 @@ static bool snap_load_workspaces(lmux_app *app, snap_rd *r) {
         r->p++;
         char title[256] = {0}, cwd[1024] = {0};
         lmux_workspace *ws = NULL;
+        static lmux_workspace task_tmp;   /* holds a "task" until the workspace exists */
+        memset(&task_tmp.task, 0, sizeof task_tmp.task);
         for (;;) {
             char key[64] = {0};
             if (!snap_read_string(r, key, sizeof key)) return false;
@@ -544,6 +596,8 @@ static bool snap_load_workspaces(lmux_app *app, snap_rd *r) {
                 if (!snap_read_string(r, title, sizeof title)) return false;
             } else if (strcmp(key, "cwd") == 0) {
                 if (!snap_read_string(r, cwd, sizeof cwd)) return false;
+            } else if (strcmp(key, "task") == 0) {
+                if (!snap_load_task(r, &task_tmp)) return false;
             } else if (strcmp(key, "id") == 0) {
                 unsigned id;
                 if (!snap_read_uint(r, &id)) return false;
@@ -556,6 +610,7 @@ static bool snap_load_workspaces(lmux_app *app, snap_rd *r) {
                 ws = workspace_create_ex(app, title, false);
                 if (!ws) return false;
                 if (cwd[0]) lmux_workspace_set_cwd(ws, cwd);
+                snap_apply_task(ws, &task_tmp);
                 snap_drop_eager_surfaces(app, ws);
                 if (!snap_load_surfaces(app, ws, r)) return false;
             } else if (!snap_skip_value(r)) {
@@ -570,6 +625,7 @@ static bool snap_load_workspaces(lmux_app *app, snap_rd *r) {
             ws = workspace_create_ex(app, title, false);
             if (!ws) return false;
             if (cwd[0]) lmux_workspace_set_cwd(ws, cwd);
+            snap_apply_task(ws, &task_tmp);
             snap_drop_eager_surfaces(app, ws);
         }
         if (snap_eat(r, ',')) continue;

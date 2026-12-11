@@ -30,6 +30,11 @@ int pane_spawn_pty(lmux_pane *p) {
      * multi-threaded, so the child may only call async-signal-safe
      * functions (no setenv/malloc) between fork and exec. */
     char **envp = pane_child_env(p);
+    /* Start in the workspace's directory (a task's worktree, or where its
+     * focused pane is). Copied now: the child may not touch the model. */
+    char start_dir[1024] = {0};
+    if (p->owner && p->owner->cwd[0])
+        snprintf(start_dir, sizeof start_dir, "%s", p->owner->cwd);
     const char *shell = getenv("SHELL");
     if (!shell) shell = "/bin/sh";
 
@@ -58,6 +63,9 @@ int pane_spawn_pty(lmux_pane *p) {
         if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
         for (int fd = 3; fd < (int)maxfd; fd++)
             close(fd);
+
+        /* A missing directory leaves the child where the daemon is. */
+        if (start_dir[0] && chdir(start_dir) != 0) { /* keep going */ }
 
         /* Child: exec the command via shell, with LMUX_* identity vars. */
         char *const argv[] = {(char *)shell, (char *)"-c", p->command, NULL};

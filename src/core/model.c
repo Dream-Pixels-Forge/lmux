@@ -304,6 +304,7 @@ void lmux_app_tick(lmux_app *a) {
                 pane_agent_tick(a, pane);  /* OSC notifications, hook-less agents */
             }
         }
+        workspace_track_cwd(a, ws);  /* live cwd and branch for the sidebar */
     }
     reap_stray_children(a);
     pthread_rwlock_unlock(&a->rw_lock);

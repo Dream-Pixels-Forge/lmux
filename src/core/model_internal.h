@@ -277,6 +277,22 @@ struct lmux_workspace {
     vec_t          env_vars;      /* array of char* in "KEY=VALUE" format */
     vec_t          auth_tokens;   /* future use */
     lmux_id        group_id;      /* session group ID, 0 = ungrouped */
+    /* cwd tracking (task.c): a task's cwd is its worktree and stays put;
+     * any other workspace follows its focused pane's working directory. */
+    bool           cwd_fixed;
+    long           cwd_probe_ms;  /* mono: last look at the focused pane  */
+    /* A task (task.c): a workspace bound to a git worktree and branch. The
+     * name is the stable identity (workspace ids change on restore). */
+    struct {
+        bool       on;
+        char       name[64];
+        char       repo[1024];    /* main checkout the worktree belongs to */
+        char       root[1024];    /* the worktree                          */
+        char       branch[128];   /* branch created for the task           */
+        char       base[128];     /* what it branched from                 */
+        char       agent[32];
+        unsigned   created;       /* unix seconds                          */
+    } task;
 };
 
 /* Session group structure */
@@ -843,6 +859,15 @@ void pane_agent_note_input(lmux_pane *p);
 void pane_agent_note_osc(lmux_pane *p, const char *text, bool waiting);
 void pane_agent_tick(lmux_app *app, lmux_pane *p);
 lmux_pane *workspace_agent_headline(lmux_workspace *ws, int *counts);
+/* task.c */
+bool git_head_branch(const char *dir, char *out, size_t cap);
+void workspace_track_cwd(lmux_app *app, lmux_workspace *ws);
+lmux_workspace *lmux_workspace_create_at(lmux_app *a, const char *title,
+                                         const char *cwd, const char *command);
+int cmd_task_create(lmux_cmd_ctx *c);
+int cmd_task_list(lmux_cmd_ctx *c);
+int cmd_task_get(lmux_cmd_ctx *c);
+int cmd_task_remove(lmux_cmd_ctx *c);
 void lmux_pane_notify(lmux_app *app, lmux_pane *p, lmux_workspace *ws,
                       const char *text, bool waiting, const char *source);
 int cmd_health_live(lmux_cmd_ctx *c);

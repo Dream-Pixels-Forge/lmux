@@ -7956,6 +7956,224 @@ class TestWorkspaceAgentHeadline(unittest.TestCase):
         self._report(pane, "working")
         self.assertEqual(self._row(ws)["agent"]["state"], "working")
 
+
+def _git(*args, cwd):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _make_repo(branch="main"):
+    d = Path(tempfile.mkdtemp(prefix="lmux-repo-")).resolve()
+    _git("init", "-q", "-b", branch, cwd=d)
+    (d / "README").write_text("hi\n")
+    _git("add", "README", cwd=d)
+    _git("commit", "-q", "-m", "init", cwd=d)
+    return d
+
+
+class TestWorkspaceCwdAndBranch(unittest.TestCase):
+    """Each workspace reports its own directory and branch (backlog bug)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+
+    def _row(self, ws):
+        return next(w for w in self.c.assert_ok("workspace.list")["workspaces"] if w["id"] == ws)
+
+    def _wait_row(self, ws, pred, timeout=5):
+        deadline = time.time() + timeout
+        row = None
+        while time.time() < deadline:
+            row = self._row(ws)
+            if pred(row):
+                return row
+            time.sleep(0.2)
+        self.fail(f"workspace {ws} never matched: {row}")
+
+    def test_create_with_cwd_starts_panes_there_and_reads_the_branch(self):
+        repo = _make_repo("feature-x")
+        self.addCleanup(shutil.rmtree, repo, True)
+        ws = int(self.c.assert_ok("workspace.create", {"title": _unique("cwd-ws"),
+                                                       "cwd": str(repo)})["id"])
+        out = repo / "pwd.txt"
+        self.c.assert_ok("surface.split", {"workspace_id": str(ws), "direction": "v",
+                                           "command": f"pwd > {shlex.quote(str(out))}"})
+        deadline = time.time() + 5
+        while time.time() < deadline and not out.exists():
+            time.sleep(0.1)
+        self.assertEqual(out.read_text().strip(), str(repo))
+        row = self._wait_row(ws, lambda r: r["git_branch"] == "feature-x")
+        self.assertEqual(row["cwd"], str(repo))
+
+    def test_create_with_bad_cwd_is_refused(self):
+        for bad in ("relative/dir", "/nonexistent/lmux-xyz"):
+            r = self.c.send("workspace.create", {"title": "x", "cwd": bad})
+            self.assertFalse(r["ok"], bad)
+            self.assertEqual(r["error"]["code"], "invalid_params")
+
+    def test_cwd_follows_the_shell(self):
+        repo = _make_repo("trunk")
+        self.addCleanup(shutil.rmtree, repo, True)
+        sub = repo / "src"
+        sub.mkdir()
+        ws = int(self.c.workspace_create(_unique("follow-ws"))["id"])
+        pane = self.c.assert_ok("pane.list", {"workspace_id": str(ws)})["panes"][0]["id"]
+        self.c.assert_ok("surface.send_text", {"pane_id": str(pane),
+                                               "text": f"cd {shlex.quote(str(sub))}\n"})
+        row = self._wait_row(ws, lambda r: r["cwd"] == str(sub))
+        self.assertEqual(row["git_branch"], "trunk")
+
+    def test_branch_of_a_worktree(self):
+        repo = _make_repo("main")
+        self.addCleanup(shutil.rmtree, repo, True)
+        wt = Path(tempfile.mkdtemp(prefix="lmux-wt-")).resolve() / "wt"
+        self.addCleanup(shutil.rmtree, wt.parent, True)
+        _git("worktree", "add", "-q", "-b", "lmux/fix-1", str(wt), cwd=repo)
+        ws = int(self.c.assert_ok("workspace.create", {"title": _unique("wt-ws"),
+                                                       "cwd": str(wt)})["id"])
+        self._wait_row(ws, lambda r: r["git_branch"] == "lmux/fix-1")
+
+    def test_branch_change_is_an_event(self):
+        repo = _make_repo("main")
+        self.addCleanup(shutil.rmtree, repo, True)
+        tap = _EventTap(_daemon.socket_path)
+        try:
+            ws = int(self.c.assert_ok("workspace.create", {"title": _unique("ev-ws"),
+                                                           "cwd": str(repo)})["id"])
+            self._wait_row(ws, lambda r: r["git_branch"] == "main")
+            _git("checkout", "-q", "-b", "other", cwd=repo)
+            d = tap.wait_for("workspace.updated",
+                             lambda d: d.get("id") == ws and d.get("git_branch") == "other")
+            self.assertIsNotNone(d)
+        finally:
+            tap.close()
+
+
+class TestTasks(unittest.TestCase):
+    """task.create / list / get / remove: the daemon side of `lmux task`."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+
+    def setUp(self):
+        self.repo = _make_repo("main")
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        self.wtdir = Path(tempfile.mkdtemp(prefix="lmux-wts-")).resolve()
+        self.addCleanup(shutil.rmtree, self.wtdir, True)
+
+    def _worktree(self, name):
+        wt = self.wtdir / name
+        _git("worktree", "add", "-q", "-b", f"lmux/{name}", str(wt), cwd=self.repo)
+        return wt
+
+    def _name(self, base):
+        return f"{base}-{int(time.time() * 1000) % 1000000}"
+
+    def test_create_list_get_remove(self):
+        name = self._name("fix-login")
+        wt = self._worktree(name)
+        out = wt / "started-in.txt"
+        r = self.c.assert_ok("task.create", {
+            "name": name, "repo": str(self.repo), "root": str(wt),
+            "branch": f"lmux/{name}", "base": "main", "agent": "claude",
+            "title": "Fix the login", "command": f"pwd > {shlex.quote(str(out))}; exec sleep 30"})
+        self.assertEqual(r["name"], name)
+        self.assertEqual(r["root"], str(wt))
+        self.assertEqual(r["checked_out"], f"lmux/{name}")
+        self.assertTrue(r["root_exists"])
+        deadline = time.time() + 5
+        while time.time() < deadline and not out.exists():
+            time.sleep(0.1)
+        self.assertEqual(out.read_text().strip(), str(wt))
+        ws = r["workspace_id"]
+        row = next(w for w in self.c.assert_ok("workspace.list")["workspaces"] if w["id"] == ws)
+        self.assertEqual(row["title"], "Fix the login")
+        self.assertEqual(row["cwd"], str(wt))
+        listed = [t["name"] for t in self.c.assert_ok("task.list", {"repo": str(self.repo)})["tasks"]]
+        self.assertEqual(listed, [name])
+        got = self.c.assert_ok("task.get", {"name": name})
+        self.assertEqual((got["agent"], got["base"]), ("claude", "main"))
+        gone = self.c.assert_ok("task.remove", {"name": name})
+        self.assertTrue(gone["closed"])
+        self.assertNotIn(ws, [w["id"] for w in self.c.assert_ok("workspace.list")["workspaces"]])
+        self.assertEqual(self.c.send("task.get", {"name": name})["error"]["code"], "not_found")
+        self.assertTrue(wt.exists(), "task.remove must not touch the worktree")
+
+    def test_task_cwd_stays_on_the_worktree(self):
+        name = self._name("pinned")
+        wt = self._worktree(name)
+        r = self.c.assert_ok("task.create", {"name": name, "root": str(wt)})
+        self.c.assert_ok("surface.send_text", {"pane_id": str(r["pane_id"]), "text": "cd /\n"})
+        time.sleep(1.5)
+        row = next(w for w in self.c.assert_ok("workspace.list")["workspaces"]
+                   if w["id"] == r["workspace_id"])
+        self.assertEqual(row["cwd"], str(wt))
+        self.c.assert_ok("task.remove", {"name": name})
+
+    def test_remove_keep_workspace(self):
+        name = self._name("keep")
+        wt = self._worktree(name)
+        r = self.c.assert_ok("task.create", {"name": name, "root": str(wt)})
+        self.assertFalse(self.c.assert_ok("task.remove", {"name": name,
+                                                          "keep_workspace": True})["closed"])
+        self.assertIn(r["workspace_id"],
+                      [w["id"] for w in self.c.assert_ok("workspace.list")["workspaces"]])
+
+    def test_validation(self):
+        wt = self._worktree(self._name("v"))
+        cases = [({"name": "Bad Name", "root": str(wt)}, "invalid_params"),
+                 ({"name": "-x", "root": str(wt)}, "invalid_params"),
+                 ({"name": "ok", "root": "relative"}, "invalid_params"),
+                 ({"name": "ok", "root": "/nonexistent/lmux"}, "invalid_params"),
+                 ({"name": "ok", "root": str(wt), "repo": "rel"}, "invalid_params")]
+        for args, code in cases:
+            r = self.c.send("task.create", args)
+            self.assertFalse(r["ok"], args)
+            self.assertEqual(r["error"]["code"], code, args)
+        name = self._name("dup")
+        self.c.assert_ok("task.create", {"name": name, "root": str(wt)})
+        self.assertEqual(self.c.send("task.create", {"name": name, "root": str(wt)})
+                         ["error"]["code"], "exists")
+        self.c.assert_ok("task.remove", {"name": name})
+
+    def test_cli_task_commands(self):
+        name = self._name("cli")
+        wt = self._worktree(name)
+        env = dict(os.environ, LMUX_SOCKET_PATH=_daemon.socket_path)
+        env.pop("LMUX_PANE_ID", None)
+        def cli(*a):
+            return subprocess.run([str(_LMUX_BIN), "--json", *a], env=env, capture_output=True,
+                                  text=True, timeout=15)
+        r = cli("task.create", "--name", name, "--root", str(wt), "--agent", "codex")
+        self.assertIn('"ok":true', r.stdout, r.stdout + r.stderr)
+        self.assertIn(name, cli("task.list").stdout)
+        self.assertIn('"agent":"codex"', cli("task.get", name).stdout)
+        r = cli("task.remove", name, "--keep-workspace")
+        self.assertIn('"closed":false', r.stdout)
+
+    def test_task_survives_snapshot_restore(self):
+        client, daemon, home = _isolated_client()
+        try:
+            name = self._name("snap")
+            wt = self._worktree(name)
+            client.assert_ok("task.create", {"name": name, "repo": str(self.repo),
+                                             "root": str(wt), "branch": f"lmux/{name}",
+                                             "agent": "gemini"})
+            saved = client.snapshot_save("task-snap.json")["path"]
+            client.snapshot_load(saved)
+            t = client.assert_ok("task.get", {"name": name})
+            self.assertEqual((t["root"], t["agent"], t["branch"]),
+                             (str(wt), "gemini", f"lmux/{name}"))
+            row = next(w for w in client.assert_ok("workspace.list")["workspaces"]
+                       if w["id"] == t["workspace_id"])
+            self.assertEqual(row["cwd"], str(wt))
+        finally:
+            _shutdown_isolated(daemon, home)
+
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never
     # unlink a socket that still answers, it may belong to a live runner.

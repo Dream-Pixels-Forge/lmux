@@ -142,6 +142,10 @@ modules:
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
+        -c src/core/task.c -o task.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
         -c src/core/osc.c -o osc.o
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
@@ -171,7 +175,7 @@ modules:
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
         -c src/core/json.c -o json.o
-      - ar rcs liblmux_core.a json.o model.o util.o log.o events.o pane.o hooks.o buffer.o notify.o snapshot.o extras.o dispatch.o cmd_workspace.o cmd_pane.o cmd_hooks.o cmd_app.o agent_state.o osc.o server.o config.o http_server.o control.o format.o registry.o
+      - ar rcs liblmux_core.a json.o model.o util.o log.o events.o pane.o hooks.o buffer.o notify.o snapshot.o extras.o dispatch.o cmd_workspace.o cmd_pane.o cmd_hooks.o cmd_app.o agent_state.o task.o osc.o server.o config.o http_server.o control.o format.o registry.o
       - >
         gcc -std=c17 -Wall -Wextra -O2 -DNDEBUG
         -Iinclude
