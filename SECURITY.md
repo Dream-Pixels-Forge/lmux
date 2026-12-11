@@ -117,6 +117,14 @@ lmux applies the following hardening practices:
   and refuses when no prompt is wired (fail closed). Per-extension
   exception isolation in event fan-out is preserved. No sandbox: treat
   an approved extension as fully privileged.
+- **Task setup scripts (approve by content)** — A repository's
+  `.lmux/setup.sh` runs in each new task worktree (`lmux task new`) only
+  after the user approves that exact content: its SHA-256 is pinned per
+  repository in `~/.config/lmux/task_setup_trust.json` (mode 0600), and
+  any change asks again. The script is shown in full before approval.
+  Off a terminal an unapproved script is skipped with a note (fail
+  closed); `--trust-setup` and `lmux task trust --yes` are the explicit
+  non-interactive approvals. It runs as the user with no sandbox.
 - **HTTP log server (opt-in, token, loopback Host)** — The log server
   (`/api/logs`, `/api/logs/stream`) is off unless the daemon is started
   with `--http-port N` or `LMUX_HTTP_PORT=N`. It binds 127.0.0.1 only.
