@@ -83,6 +83,20 @@ def _http_url(path):
     return f"http://127.0.0.1:{HTTP_PORT}{path}{sep}token={info.get('token', '')}"
 
 
+
+def _core_source():
+    """model.c plus the files split out of it (everything that includes
+    model_internal.h), concatenated. Tests that inspect daemon source read
+    this instead of model.c alone, so they keep working as code moves."""
+    core = Path(__file__).resolve().parent.parent / "src" / "core"
+    parts = [core / "model.c"]
+    if (core / "model_internal.h").exists():
+        parts.insert(0, core / "model_internal.h")
+    parts += sorted(f for f in core.glob("*.c")
+                    if f.name != "model.c"
+                    and '#include "model_internal.h"' in f.read_text())
+    return "\n".join(f.read_text() for f in parts)
+
 def _ensure_daemon():
     """Start (once) the daemon shared by all test classes.
 
@@ -1091,7 +1105,7 @@ class TestLogsEmitNoMidLoopGrowth(unittest.TestCase):
 
     def test_emit_loop_has_no_realloc_or_oom_cleanup(self):
         repo = Path(__file__).parent.parent
-        model_c = (repo / "src" / "core" / "model.c").read_text()
+        model_c = _core_source()
         emit_pos = model_c.find("for (int k = 0; k < count; k++)")
         self.assertNotEqual(emit_pos, -1, "expected the logs emit loop")
         emit_end = model_c.find("free(lines);", emit_pos)
@@ -1108,7 +1122,7 @@ class TestLogsEmitNoMidLoopGrowth(unittest.TestCase):
 
     def test_lines_malloc_oom_frees_result(self):
         repo = Path(__file__).parent.parent
-        model_c = (repo / "src" / "core" / "model.c").read_text()
+        model_c = _core_source()
         malloc_pos = model_c.find(
             "char **lines = malloc(sizeof(char *) * (size_t)log_limit)")
         self.assertNotEqual(malloc_pos, -1, "expected the lines malloc")
@@ -3057,10 +3071,10 @@ class TestNestedTruncationIsAnnounced(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.model_c = Path(__file__).parent.parent / "src" / "core" / "model.c"
+        cls.model_c = None
 
     def test_no_scratch_buffers_remain_in_the_snapshot_loader(self):
-        text = self.model_c.read_text()
+        text = _core_source()
         for gone in ("buf_copy", "sfcopy", "pncopy"):
             self.assertNotIn(gone, text,
                              f"{gone} must not come back: the parser decodes "
@@ -3068,7 +3082,7 @@ class TestNestedTruncationIsAnnounced(unittest.TestCase):
 
     def test_load_path_does_not_count_braces(self):
         """The original bug: brace counting mis-parses any '}' in a string."""
-        text = self.model_c.read_text()
+        text = _core_source()
         start = text.index("bool lmux_snapshot_load(lmux_app")
         end = text.index("bool lmux_snapshot_load_with_recovery", start)
         body = text[start:end]
@@ -3078,10 +3092,10 @@ class TestNestedTruncationIsAnnounced(unittest.TestCase):
 
     def test_parser_escapes_are_string_aware(self):
         """A string value containing a brace must not terminate its object."""
-        text = self.model_c.read_text()
-        self.assertIn("static bool snap_read_string", text,
+        text = _core_source()
+        self.assertIn("bool snap_read_string", text,
                       "the reader must decode strings with escape handling")
-        start = text.index("static bool snap_read_string")
+        start = text.index("bool snap_read_string(snap_rd *r, char *out, size_t cap) {")
         window = text[start:start + 1400]
         self.assertIn("'\\\\'", window,
                       "snap_read_string must handle the escape character, "
@@ -5982,8 +5996,8 @@ class TestHardeningBatch(unittest.TestCase):
         sys.path.insert(0, str(cls.repo / "gui"))
 
     def test_snapshot_no_follow_open(self):
-        """model.c snapshot load: O_NOFOLLOW|O_CLOEXEC + fstat + re-validate."""
-        src = (self.repo / "src" / "core" / "model.c").read_text()
+        """snapshot load: O_NOFOLLOW|O_CLOEXEC + fstat + re-validate."""
+        src = _core_source()
         self.assertIn("O_NOFOLLOW", src)
         self.assertIn("O_CLOEXEC", src)
         self.assertIn("snapshot_open_nofollow", src)

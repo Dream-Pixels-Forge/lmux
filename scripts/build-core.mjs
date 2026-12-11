@@ -3,7 +3,9 @@
  * build-core.mjs — Compile the lmux core C library (liblmux_core.a).
  *
  * Builds:
- *   src/core/model.c    — Workspace/surface/pane model, JSON dispatch, snapshot
+ *   src/core/model.c    — App lifecycle, workspaces, surfaces, windows
+ *   src/core/dispatch.c, cmd_*.c and the other files split out of model.c
+ *                         (see src/core/model_internal.h)
  *   src/core/osc.c      — OSC 9/99/777 terminal notification parser
  *   src/core/server.c   — Unix domain socket JSON protocol server
  *   src/core/control.c  — Control-mode framing + event fan-out (ISS-0029)
@@ -14,7 +16,7 @@
  */
 
 import { execSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -44,6 +46,8 @@ const CFLAGS = [
 const sources = [
     join(ROOT, "src", "core", "json.c"),
     join(ROOT, "src", "core", "model.c"),
+    join(ROOT, "src", "core", "dispatch.c"),
+    join(ROOT, "src", "core", "cmd_workspace.c"),
     join(ROOT, "src", "core", "http_server.c"),
     join(ROOT, "src", "core", "osc.c"),
     join(ROOT, "src", "core", "server.c"),
@@ -69,5 +73,9 @@ for (const src of sources) {
 /* Archive into static library. */
 const ar = process.env.AR || "ar";
 const lib = join(BUILD, "liblmux_core.a");
+/* Start from an empty archive: `ar rcs` only adds and replaces members, so
+ * objects from another checkout (a file that no longer exists here) would
+ * stay in the library and break the link. */
+rmSync(lib, { force: true });
 execSync(`${ar} rcs "${lib}" ${objects.join(" ")}`, { stdio: "inherit", cwd: ROOT });
 console.log(`\n✓ ${lib}`);
