@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- Every workspace showed the same directory and branch (the GUI's or the
+  daemon's). A workspace now reports where its focused pane actually is
+  and the branch checked out there (worktrees included), updated within a
+  second, with a `workspace.updated` event.
 - The sidebar's waiting marker cleared as soon as you opened the workspace,
   while its agent was still blocked. The marker now follows the agent's
   state: it stays until the agent moves on.
@@ -118,6 +122,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- Tasks, the daemon side of `lmux task`: `task.create` registers a git
+  worktree as a task, with a workspace rooted there whose first pane runs
+  the given command (the agent). `task.list`, `task.get` and `task.remove`.
+  Tasks are saved in the session snapshot and come back with their panes
+  in the worktree.
+- `workspace.create --cwd DIR`: its panes start in DIR. Panes now start in
+  their workspace's directory.
 
 - Agent state per pane: starting, working, blocked, idle, done, failed.
   `lmux agent report <state> [--agent NAME] [--reason TEXT] [--session ID]

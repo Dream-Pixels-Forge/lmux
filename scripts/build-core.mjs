@@ -61,6 +61,7 @@ const sources = [
     join(ROOT, "src", "core", "cmd_hooks.c"),
     join(ROOT, "src", "core", "cmd_app.c"),
     join(ROOT, "src", "core", "agent_state.c"),
+    join(ROOT, "src", "core", "task.c"),
     join(ROOT, "src", "core", "http_server.c"),
     join(ROOT, "src", "core", "osc.c"),
     join(ROOT, "src", "core", "server.c"),

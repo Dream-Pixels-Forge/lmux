@@ -14,8 +14,18 @@ int cmd_workspace_create(lmux_cmd_ctx *c) {
         char group[256] = {0};
         json_extract_string(args_json, "title", title, sizeof title);
         json_extract_string(args_json, "group", group, sizeof group);
-        
-        lmux_workspace *ws = lmux_workspace_create(app, title);
+        /* cwd: where its panes start (an existing absolute directory). */
+        char cwd[1024] = {0};
+        json_extract_string(args_json, "cwd", cwd, sizeof cwd);
+        struct stat cst;
+        if (cwd[0] && (cwd[0] != '/' || stat(cwd, &cst) != 0 || !S_ISDIR(cst.st_mode))) {
+            RESULT_SETF("{\"ok\":false,\"error\":{\"code\":\"invalid_params\","
+                        "\"message\":\"cwd must be an existing absolute directory\"}}");
+            goto done;
+        }
+
+        lmux_workspace *ws = cwd[0] ? lmux_workspace_create_at(app, title, cwd, NULL)
+                                    : lmux_workspace_create(app, title);
         if (ws) {
             /* If group specified, add workspace to session group */
             if (group[0]) {

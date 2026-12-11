@@ -269,11 +269,15 @@ static void test_monitor_silence_hook(void) {
         lmux_app_tick(app);
     }
     
-    /* Check if monitor-silence hook fired */
-    char *event = lmux_event_pop(app);
-    ASSERT(event != NULL, "event should be queued for monitor-silence");
-    ASSERT(strstr(event, "monitor-silence") != NULL, "event should mention monitor-silence");
-    free(event);
+    /* Check if monitor-silence hook fired. Other events (e.g. the
+     * workspace's branch being detected) may be queued ahead of it. */
+    bool found = false;
+    char *event;
+    while ((event = lmux_event_pop(app)) != NULL) {
+        if (strstr(event, "monitor-silence")) found = true;
+        free(event);
+    }
+    ASSERT(found, "a queued event should mention monitor-silence");
     
     lmux_app_free(app); teardown(); PASS();
 }

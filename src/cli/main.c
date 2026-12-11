@@ -808,9 +808,17 @@ static char *build_json_command(int argc, char **argv) {
             args_len = snprintf(args_buf, sizeof args_buf, "\"path\":\"%s\"", (json_escape(argv[1], _esc, sizeof _esc), _esc));
         }
     }
-    /* workspace.create <title> */
+    /* workspace.create <title> [--cwd DIR] */
     else if (strcmp(cmd, "workspace.create") == 0 && argc >= 2) {
         args_len = snprintf(args_buf, sizeof args_buf, "\"title\":\"%s\"", (json_escape(argv[1], _esc, sizeof _esc), _esc));
+        for (int i = 2; i + 1 < argc; i++) {
+            if (strcmp(argv[i], "--cwd") != 0) continue;
+            json_escape(argv[i + 1], _esc, sizeof _esc);
+            int w = snprintf(args_buf + args_len, sizeof args_buf - args_len, ",\"cwd\":\"%s\"", _esc);
+            if (w < 0 || (size_t)w >= sizeof args_buf - args_len) return NULL;
+            args_len += w;
+            break;
+        }
     }
     /* workspace close <id> */
     else if (strcmp(cmd, "workspace.close") == 0 && argc >= 2) {
@@ -1125,6 +1133,37 @@ static char *build_json_command(int argc, char **argv) {
             args_len += w;
         }
     }
+    /* task.* [NAME] [--key value ...] [--flag]: flags become arguments
+     * (dashes to underscores); a bare word is the task name. */
+    else if (strncmp(cmd, "task.", 5) == 0 || strncmp(cmd, "task_", 5) == 0) {
+        for (int i = 1; i < argc; i++) {
+            const char *key = NULL, *val = NULL;
+            char kbuf[64];
+            bool is_bool = false;
+            if (strncmp(argv[i], "--", 2) == 0 && argv[i][2]) {
+                snprintf(kbuf, sizeof kbuf, "%s", argv[i] + 2);
+                for (char *q = kbuf; *q; q++) if (*q == '-') *q = '_';
+                key = kbuf;
+                if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) val = argv[++i];
+                else is_bool = true;
+            } else if (argv[i][0] != '-') {
+                key = "name";
+                val = argv[i];
+            }
+            if (!key) continue;
+            int w;
+            if (is_bool) {
+                w = snprintf(args_buf + args_len, sizeof args_buf - args_len, "%s\"%s\":true",
+                             args_len ? "," : "", key);
+            } else {
+                json_escape(val, _esc, sizeof _esc);
+                w = snprintf(args_buf + args_len, sizeof args_buf - args_len, "%s\"%s\":\"%s\"",
+                             args_len ? "," : "", key, _esc);
+            }
+            if (w < 0 || (size_t)w >= sizeof args_buf - args_len) return NULL;
+            args_len += w;
+        }
+    }
     /* agent.list — no args */
     else if (strcmp(cmd, "agent.list") == 0 || strcmp(cmd, "agent_list") == 0) {
         /* args: {} — args_len stays 0 */
@@ -1309,6 +1348,7 @@ static char *build_json_command(int argc, char **argv) {
                strcmp(cmd, "session.save") == 0 ||
                strcmp(cmd, "session.restore") == 0 ||
                strcmp(cmd, "agent.list") == 0 || strcmp(cmd, "agent.states") == 0 ||
+               strcmp(cmd, "task.list") == 0 ||
                strcmp(cmd, "agent.hibernate") == 0 || strcmp(cmd, "agent.resume") == 0 ||
                strcmp(cmd, "agent.hibernation.status") == 0 ||
                strcmp(cmd, "notification.ring") == 0 || strcmp(cmd, "notification.ring.clear") == 0 ||
