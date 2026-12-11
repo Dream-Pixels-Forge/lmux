@@ -49,9 +49,12 @@ announcement.
 
 lmux applies the following hardening practices:
 
-- **Socket ownership verification** — The daemon refuses connections to
-  sockets not owned by the current user, preventing impersonation.
-  (`gui/daemon_client.py`)
+- **Socket ownership verification** — Clients refuse a daemon socket run
+  by another user, so a socket squatted at the default path (for example
+  `/tmp/lmux.sock` when `XDG_RUNTIME_DIR` is unset) cannot impersonate
+  the daemon. The CLI checks the server's SO_PEERCRED uid after
+  connecting (`src/cli/main.c`); the GUI checks the socket's owner
+  (`gui/daemon_client.py`).
 
 - **GUI lock is not a security boundary (ISS-0015)** — The GUI login
   dialog (`gui/auth.py`) is a screen-lock nicety against casual

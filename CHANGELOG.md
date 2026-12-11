@@ -44,6 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- Long values are no longer cut short in replies and events. Escaped
+  strings went through sixteen 4 KiB per-thread slots, so a value whose
+  escaped form passed 4 KiB was truncated (a 2 KiB clipboard entry of
+  control characters is 12 KiB escaped). The slots now grow to fit and are
+  freed when their thread exits.
+- The CLI refuses a daemon socket served by another user. Without
+  `XDG_RUNTIME_DIR` its default is `/tmp/lmux.sock`, which another local
+  user could create first and then read our `send-keys` payloads. It checks
+  the server's SO_PEERCRED uid after connecting.
 - In the daemon, `pane-died` / `pane-exited` hooks now fire and pane exit
   codes are kept. The daemon's SIGCHLD handler reaped every child with
   `waitpid(-1)`, so the per-pane check found nothing to read. The handler now

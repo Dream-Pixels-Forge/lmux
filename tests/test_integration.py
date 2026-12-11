@@ -5619,6 +5619,67 @@ class TestFeedsExtension(unittest.TestCase):
 
 
 # ====================================================================
+# Phase 0 — long escaped values and the CLI's socket owner check
+# ====================================================================
+
+class TestLongEscapedValues(unittest.TestCase):
+    """lmux_json_esc used 4 KiB slots, so a value whose escaped form was
+    longer came back cut short. Control characters escape to six bytes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+
+    def test_clipboard_entry_of_control_chars_comes_back_whole(self):
+        text = "".join(chr(1 + i % 7) for i in range(2000))   # 12 000 bytes escaped
+        self.assertTrue(self.c.send("clipboard.copy", {"text": text}).get("ok"))
+        entries = self.c.send("clipboard.list", {})["result"]["entries"]
+        self.assertIn(text, [e["text"] for e in entries])
+
+
+class TestCliRefusesForeignSocket(unittest.TestCase):
+    """The CLI must not talk to a socket served by another user (e.g. one
+    squatted at /tmp/lmux.sock)."""
+
+    def test_socket_served_by_another_uid_is_refused(self):
+        if os.getuid() != 0:
+            self.skipTest("needs root to run a listener as another uid")
+        path = f"/tmp/lmux-foreign-{os.getpid()}.sock"
+        Path(path).unlink(missing_ok=True)
+        server = subprocess.Popen(
+            [sys.executable, "-c",
+             "import os,socket,sys\n"
+             "s=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);os.chmod(sys.argv[1],0o777)\n"
+             "os.setgid(65534);os.setuid(65534);s.listen(4)\n"
+             "while True:\n"
+             "  c,_=s.accept();c.recv(65536)\n"
+             "  c.sendall(b'{\"ok\":true,\"result\":{\"pong\":true}}\\n');c.close()\n",
+             path])
+        try:
+            for _ in range(50):
+                if Path(path).exists():
+                    break
+                time.sleep(0.05)
+            cli = Path(__file__).resolve().parent.parent / "build" / "lmux"
+            r = subprocess.run([str(cli), "--socket", path, "ping"],
+                               capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("refusing", r.stderr)
+            self.assertNotIn("pong", r.stdout)
+        finally:
+            server.kill()
+            server.wait()
+            Path(path).unlink(missing_ok=True)
+
+    def test_own_daemon_still_works(self):
+        c = _ensure_daemon()
+        cli = Path(__file__).resolve().parent.parent / "build" / "lmux"
+        r = subprocess.run([str(cli), "--socket", c.socket_path, "ping"],
+                           capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+# ====================================================================
 # Clipboard History — clipboard manager
 # ====================================================================
 
