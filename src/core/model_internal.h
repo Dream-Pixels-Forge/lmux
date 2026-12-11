@@ -184,6 +184,17 @@ struct lmux_pane {
     char          agent_reason[256];    /* e.g. the permission prompt text  */
     char          agent_session[96];    /* the agent's own session id       */
     long          agent_since_ms;       /* wall clock of the last change    */
+    /* Fallback for agents without hooks (agent_state.c). The pty reader
+     * only records; the tick turns these into notifications and states. */
+    int           agent_source;         /* LMUX_AGENT_SRC_*                  */
+    char          agent_fg[32];         /* agent seen in the foreground     */
+    long          agent_out_ms;         /* mono: last output not echoing input */
+    long          agent_in_ms;          /* mono: last input sent to the pane */
+    long          agent_attn_ms;        /* mono: last OSC notification      */
+    long          agent_probe_ms;       /* mono: last foreground probe      */
+    char          osc_pending[512];     /* OSC 9/99/777 text not yet handled */
+    bool          osc_pending_set;
+    bool          osc_pending_waiting;
 
     bool          remain_on_exit;
     bool          pane_died;                   /* true when child has exited but pane kept */
@@ -826,6 +837,13 @@ int cmd_agent_states(lmux_cmd_ctx *c);
 bool pane_set_agent_state(lmux_app *app, lmux_pane *p, lmux_agent_state s,
                           const char *agent, const char *reason, const char *session);
 void pane_agent_on_exit(lmux_app *app, lmux_pane *p, int exit_code);
+enum { LMUX_AGENT_SRC_NONE = 0, LMUX_AGENT_SRC_HOOK = 1, LMUX_AGENT_SRC_HEURISTIC = 2 };
+void pane_agent_note_output(lmux_pane *p);
+void pane_agent_note_input(lmux_pane *p);
+void pane_agent_note_osc(lmux_pane *p, const char *text, bool waiting);
+void pane_agent_tick(lmux_app *app, lmux_pane *p);
+void lmux_pane_notify(lmux_app *app, lmux_pane *p, lmux_workspace *ws,
+                      const char *text, bool waiting, const char *source);
 int cmd_health_live(lmux_cmd_ctx *c);
 int cmd_health_ready(lmux_cmd_ctx *c);
 int cmd_metrics(lmux_cmd_ctx *c);

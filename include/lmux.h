@@ -552,7 +552,9 @@ void             lmux_osc_parser_free(lmux_osc_parser *p);
  * *out_text is filled with the body (caller owns the buffer's lifetime
  * until the next feed call) and the function returns true. OSC 133
  * shell-integration markers (ISS-0037) complete with the marker payload
- * (A / B / C / D<code>) as the body. */
+ * (A / B / C / D<code> / D;<code>) as the body. OSC 777 yields "title: body"
+ * and only for "notify"; OSC 9 command forms such as "4;1;50" (progress)
+ * complete without a result. */
 bool lmux_osc_parser_feed(lmux_osc_parser *p, const char *bytes, size_t n,
                           const char **out_text, bool *out_waiting);
 

@@ -44,26 +44,7 @@ int cmd_notification_create(lmux_cmd_ctx *c) {
          * notification to that pane and, unless given, its workspace. */
         lmux_pane *src_pane = pane_str[0] ? app_find_pane(app, (lmux_id)atol(pane_str)) : NULL;
         lmux_workspace *ws = ws_id[0] ? lmux_workspace_by_id(app, (lmux_id)atol(ws_id)) : NULL;
-        if (!ws && src_pane) ws = src_pane->owner;
-        if (ws) lmux_workspace_notify(ws, text, waiting);
-        else    lmux_notify(app, text, waiting);
-        lmux_notification *created = app->notifications.len
-            ? app->notifications.items[app->notifications.len - 1] : NULL;
-        if (created && src_pane) created->pane_id = src_pane->id;
-        /* Desktop notification for waiting (agent-input-required) alerts */
-        if (waiting) {
-            char dtitle[128];
-            snprintf(dtitle, sizeof dtitle, "lmux");
-            lmux_desktop_notify(dtitle, text);
-        }
-        lmux_event_push(app, "notification.created", "notification",
-            "\"seq\":%llu,\"text\":\"%s\",\"waiting\":%s,"
-            "\"workspace_id\":\"%s\",\"pane_id\":%u",
-            (unsigned long long)app->notify_seq,
-            lmux_json_esc(text),
-            waiting ? "true" : "false",
-            lmux_json_esc(created ? created->workspace_id : ""),
-            created ? (unsigned)created->pane_id : 0u);
+        lmux_pane_notify(app, src_pane, ws, text, waiting, "api");
         RESULT_SETF( "{\"ok\":true,\"result\":{\"seq\":%llu}}",
                            (unsigned long long)app->notify_seq);
         goto done;

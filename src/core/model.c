@@ -301,6 +301,7 @@ void lmux_app_tick(lmux_app *a) {
                 pane_view_pump_input(pane);  /* keystrokes/resizes from the GUI */
                 pane_drain_pty(pane);  /* Drain pty to capture output for monitoring */
                 check_pane_monitoring(a, pane);
+                pane_agent_tick(a, pane);  /* OSC notifications, hook-less agents */
             }
         }
     }

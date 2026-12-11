@@ -77,8 +77,8 @@ static void test_osc_777_parse(void) {
     const char *text = NULL;
     bool waiting = false;
 
-    /* OSC 777: ESC ] 777 ; key=value ; key=value ST */
-    const char *seq = "\033]777;type=test;text=notification message\033\\";
+    /* OSC 777 (rxvt): ESC ] 777 ; notify ; <title> ; <body> ST */
+    const char *seq = "\033]777;notify;test;notification message\033\\";
     bool ok = lmux_osc_parser_feed(p, seq, strlen(seq), &text, &waiting);
     ASSERT(ok, "should parse OSC 777 sequence");
     ASSERT(text != NULL, "text should be non-NULL");
@@ -248,6 +248,49 @@ static void test_osc_133_parse(void) {
  * Main
  * ────────────────────────────────────────────── */
 
+/* Decode one sequence; returns the text (or NULL) in a static buffer. */
+static const char *decode(const char *seq, bool *waiting) {
+    static char out[512];
+    lmux_osc_parser *p = lmux_osc_parser_new();
+    const char *text = NULL;
+    bool w = false;
+    lmux_osc_parser_feed(p, seq, strlen(seq), &text, &w);
+    if (text) snprintf(out, sizeof out, "%s", text);
+    lmux_osc_parser_free(p);
+    if (waiting) *waiting = w;
+    return text ? out : NULL;
+}
+
+static void test_osc_notification_text(void) {
+    TEST("OSC 9 / 777 / 99 notifications decode to their text");
+    bool w = false;
+    const char *t = decode("\033]9;build finished\007", &w);
+    ASSERT(t && strcmp(t, "build finished") == 0, "OSC 9 text");
+    ASSERT(!w, "OSC 9 is not waiting");
+    t = decode("\033]9;a;b\007", NULL);
+    ASSERT(t && strcmp(t, "a;b") == 0, "OSC 9 keeps ';' in its text");
+    t = decode("\033]777;notify;Codex;needs approval\033\\", &w);
+    ASSERT(t && strcmp(t, "Codex: needs approval") == 0, "OSC 777 title: body");
+    ASSERT(!w, "OSC 777 'notify' must not read as waiting");
+    t = decode("\033]777;notify;just a body\007", NULL);
+    ASSERT(t && strcmp(t, "just a body") == 0, "OSC 777 without a title");
+    t = decode("\033]133;D;7\007", NULL);
+    ASSERT(t && strcmp(t, "D;7") == 0, "OSC 133 D;<code> keeps its separator");
+    t = decode("\033]99;i=1:d=0;Approve?\007", &w);
+    ASSERT(t && strcmp(t, "Approve?") == 0, "OSC 99 text after its metadata");
+    ASSERT(w, "OSC 99 'i' metadata means waiting");
+    PASS();
+}
+
+static void test_osc_non_notifications_are_dropped(void) {
+    TEST("OSC 9 progress and other OSC 777 commands are not notifications");
+    ASSERT(decode("\033]9;4;1;50\007", NULL) == NULL, "OSC 9;4 progress");
+    ASSERT(decode("\033]9;4;0\033\\", NULL) == NULL, "OSC 9;4 clear");
+    ASSERT(decode("\033]777;preexec\007", NULL) == NULL, "OSC 777 preexec");
+    ASSERT(decode("\033]777;precmd;x\007", NULL) == NULL, "OSC 777 precmd");
+    PASS();
+}
+
 int main(void) {
     printf("lmux OSC Parser Unit Tests\n");
     printf("==========================\n\n");
@@ -261,6 +304,8 @@ int main(void) {
     test_osc_multi_feed();
     test_osc_bel_terminator();
     test_osc_reset();
+    test_osc_notification_text();
+    test_osc_non_notifications_are_dropped();
 
     printf("\n==========================\n");
     printf("Tests: %d passed, %d failed, %d total\n\n",
