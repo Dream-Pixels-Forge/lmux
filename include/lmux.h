@@ -796,8 +796,13 @@ void lmux_focus_history_clear(struct lmux_focus_history *h);
 /* HTTP Server for SSE log streaming                                  */
 /* ------------------------------------------------------------------ */
 
+/* Optional loopback HTTP log server (/api/logs, /api/logs/stream). Off
+ * unless the daemon is started with --http-port N or LMUX_HTTP_PORT=N.
+ * Every request needs the per-start token and a loopback Host header. */
 int lmux_http_server_start(lmux_app *app, int port);
 void lmux_http_server_stop(void);
+int lmux_http_server_port(void);          /* 0 when not running */
+const char *lmux_http_server_token(void); /* NULL when not running */
 
 /* Accessor for app config */
 const char *lmux_app_get_log_file(const lmux_app *app);

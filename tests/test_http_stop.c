@@ -61,6 +61,8 @@ static int tests_fail = 0;
 } while (0)
 
 static int g_port = 0;
+/* Copied at start: clients keep using it while stop() frees the server. */
+static char g_token[65];
 static volatile int g_stop_done = 0;
 static volatile int g_keep_clients = 1;
 
@@ -83,7 +85,11 @@ static int dial(void) {
 static int short_request(void) {
     int fd = dial();
     if (fd < 0) return 0;
-    const char *req = "GET /api/logs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    char req[256];
+    snprintf(req, sizeof req,
+             "GET /api/logs HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+             "Authorization: Bearer %s\r\nConnection: close\r\n\r\n",
+             g_port, g_token);
     ssize_t w = write(fd, req, strlen(req));
     if (w != (ssize_t)strlen(req)) { close(fd); return 0; }
     char buf[65536];
@@ -117,7 +123,11 @@ static void *sse_client_thread(void *arg) {
     (void)arg;
     int fd = dial();
     if (fd < 0) return NULL;
-    const char *req = "GET /api/logs/stream HTTP/1.1\r\nHost: x\r\n\r\n";
+    char req[256];
+    snprintf(req, sizeof req,
+             "GET /api/logs/stream HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+             "Authorization: Bearer %s\r\n\r\n",
+             g_port, g_token);
     if (write(fd, req, strlen(req)) != (ssize_t)strlen(req)) {
         close(fd);
         return NULL;
@@ -169,6 +179,7 @@ static int start_server_on_scratch_port(lmux_app *app) {
     for (int p = 18080; p < 18088; p++) {
         if (lmux_http_server_start(app, p) == 0) {
             g_port = p;
+            snprintf(g_token, sizeof g_token, "%s", lmux_http_server_token());
             return 0;
         }
     }
@@ -224,6 +235,7 @@ static void test_stop_returns_with_live_workers(void) {
     /* The listen socket must really be gone: the same port restarts. */
     ASSERT(lmux_http_server_start(app, g_port) == 0,
            "server should restart on the same port after stop");
+    snprintf(g_token, sizeof g_token, "%s", lmux_http_server_token());  /* new per start */
     ASSERT(short_request(), "request after restart should return 200");
     lmux_http_server_stop();
 
