@@ -1066,8 +1066,8 @@ static char *build_json_command(int argc, char **argv) {
     }
     /* agent.report <state> [--agent A] [--reason R] [--session S] [--pane P]
      * [--from-stdin]: an agent hook reports its state. --from-stdin reads the
-     * hook's JSON payload and takes the reason from "message" (or "reason")
-     * and the session from "session_id" unless given as flags. */
+     * hook's JSON payload and takes the reason from "message", "reason" or
+     * "tool_name", and the session from "session_id", unless given as flags. */
     else if (strcmp(cmd, "agent.report") == 0 || strcmp(cmd, "agent_report") == 0) {
         const char *state = NULL, *agent = NULL, *reason = NULL, *session = NULL, *pane = NULL;
         bool from_stdin = false;
@@ -1093,7 +1093,8 @@ static char *build_json_command(int argc, char **argv) {
                 n += (size_t)r;
             payload[n] = 0;
             if (!reason && (lmux_json_extract_top_string(payload, "message", in_reason, sizeof in_reason) ||
-                            lmux_json_extract_top_string(payload, "reason", in_reason, sizeof in_reason)))
+                            lmux_json_extract_top_string(payload, "reason", in_reason, sizeof in_reason) ||
+                            lmux_json_extract_top_string(payload, "tool_name", in_reason, sizeof in_reason)))
                 reason = in_reason;
             if (!session && lmux_json_extract_top_string(payload, "session_id", in_session, sizeof in_session))
                 session = in_session;
@@ -1909,6 +1910,8 @@ static void print_usage(void) {
     printf("  health.ready                       Check if daemon is ready\n");
     printf("  metrics                            Show server metrics\n");
     printf("  logs [level] [--follow] [--limit N]  Show recent logs (level: debug|info|warn|error)\n");
+    printf("  agent-hooks status|diff|install|uninstall [AGENT...] [--yes]\n");
+    printf("                                     Add lmux state hooks to Claude Code, Codex, Gemini\n");
     printf("  control.attach                     Enter control mode (framed; use with -C)\n");
     printf("  refresh-client [-B name:what:format] Subscribe/unsubscribe control notifications\n\n");
     printf("Tmux compatibility:\n");
@@ -2162,6 +2165,44 @@ int main(int argc, char **argv) {
         fflush(stdout);
         execlp("python3", "python3", script, "--port", port_str, (char *)NULL);
         perror("lmux: failed to start web server");
+        return 1;
+    }
+
+    /* agent-hooks: install lmux's state hooks into AI agents' own configs.
+     * Runs gui/agent_integrations.py, found next to this binary in the source
+     * tree, the Flatpak (/app/lib/lmux) or the .deb/AppImage (lib/lmux/gui). */
+    if (strcmp(command, "agent-hooks") == 0 || strcmp(command, "agent_hooks") == 0 ||
+        (strcmp(command, "agent") == 0 && argc >= 2 && strcmp(argv[1], "hooks") == 0)) {
+        if (strcmp(command, "agent") == 0) { argc--; argv++; }
+        char exe[1024];
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (n <= 0) { fprintf(stderr, "lmux: cannot locate own binary\n"); return 1; }
+        exe[n] = 0;
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", exe);
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = 0;
+        static const char *rel[] = {"../gui", "../lib/lmux", "../lib/lmux/gui", NULL};
+        static char script[1200];
+        bool found = false;
+        for (int k = 0; rel[k] && !found; k++) {
+            int w = snprintf(script, sizeof script, "%s/%s/agent_integrations.py", dir, rel[k]);
+            found = w > 0 && (size_t)w < sizeof script && access(script, R_OK) == 0;
+        }
+        if (!found) { fprintf(stderr, "lmux: cannot find agent_integrations.py\n"); return 1; }
+        /* Hooks run this CLI by path. An AppImage's path is a temporary mount,
+         * so there the script uses whichever lmux is on PATH instead. */
+        char **av = calloc((size_t)argc + 6, sizeof *av);
+        if (!av) return 1;
+        int k = 0;
+        av[k++] = "python3";
+        av[k++] = "-I";
+        av[k++] = script;
+        for (int a = 1; a < argc; a++) av[k++] = argv[a];
+        if (!getenv("APPIMAGE")) { av[k++] = "--lmux"; av[k++] = exe; }
+        av[k] = NULL;
+        execvp("python3", av);
+        perror("lmux: failed to run python3");
         return 1;
     }
 
