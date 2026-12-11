@@ -67,6 +67,12 @@ guards the model; read-only commands take the read lock.
 ```
 
 - One request per connection, terminated by a newline.
+- Protocol v2 is opt-in per request: add `"v":2` and an optional `"id"`
+  (a string or an integer), and the reply starts with the same `"v"` and
+  `"id"`: `{"v":2,"id":"r7","ok":true,"result":{...}}`. Requests without
+  `"v"` get v1 replies, unchanged. `hello` (`{"cmd":"hello","args":
+  {"versions":[1,2]}}`) reports the versions the daemon speaks, the one
+  picked for the client, the daemon version and its capabilities.
 - Dispatch looks the command up in `cmd_table` (`src/core/dispatch.c`), a
   sorted array with one row per name, aliases included. Each handler is a
   `cmd_<name>(lmux_cmd_ctx *)` function in one of the `cmd_*.c` files.

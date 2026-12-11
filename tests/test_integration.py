@@ -5636,6 +5636,69 @@ class TestFeedsExtension(unittest.TestCase):
 # Phase 0 — long escaped values and the CLI's socket owner check
 # ====================================================================
 
+class TestProtocolV2(unittest.TestCase):
+    """Opt-in v2 framing ("v" + "id" echoed first) and the hello handshake.
+    v1 requests must get exactly the replies they always did."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+
+    def _raw(self, req):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(10)
+            s.connect(self.c.socket_path)
+            s.sendall((req if isinstance(req, str) else json.dumps(req)).encode() + b"\n")
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        return data.decode().strip()
+
+    def test_hello_negotiates(self):
+        r = json.loads(self._raw({"cmd": "hello", "args": {"versions": [1, 2]}}))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"]["protocol"], 2)
+        self.assertEqual(r["result"]["versions"], [1, 2])
+        self.assertIn("request-id", r["result"]["capabilities"])
+        self.assertGreater(r["result"]["commands"], 100)
+        r1 = json.loads(self._raw({"cmd": "hello", "args": {"versions": [1]}}))
+        self.assertEqual(r1["result"]["protocol"], 1)
+        bad = json.loads(self._raw({"cmd": "hello", "args": {"versions": [7, 12]}}))
+        self.assertEqual(bad["error"]["code"], "unsupported_version")
+
+    def test_v2_reply_puts_v_and_id_first(self):
+        raw = self._raw({"v": 2, "id": "req-7", "cmd": "ping", "args": {}})
+        self.assertTrue(raw.startswith('{"v":2,"id":"req-7",'), raw)
+        r = json.loads(raw)
+        self.assertTrue(r["ok"])
+        n = json.loads(self._raw({"v": 2, "id": 42, "cmd": "workspace.list", "args": {}}))
+        self.assertEqual((n["v"], n["id"]), (2, 42))
+        q = json.loads(self._raw({"v": 2, "id": "a\"b\\c", "cmd": "ping", "args": {}}))
+        self.assertEqual(q["id"], "a\"b\\c")
+
+    def test_v2_errors_keep_the_id(self):
+        r = json.loads(self._raw({"v": 2, "id": "e1", "cmd": "no.such.command", "args": {}}))
+        self.assertEqual((r["v"], r["id"], r["ok"]), (2, "e1", False))
+        self.assertEqual(r["error"]["code"], "unknown_command")
+
+    def test_bad_version_and_id(self):
+        r = json.loads(self._raw({"v": 9, "id": "x", "cmd": "ping", "args": {}}))
+        self.assertEqual(r["error"]["code"], "unsupported_version")
+        self.assertEqual(r["id"], "x")
+        r = json.loads(self._raw({"v": 2, "id": [1], "cmd": "ping", "args": {}}))
+        self.assertEqual(r["error"]["code"], "invalid_request")
+
+    def test_v1_reply_is_unchanged(self):
+        a = self._raw({"cmd": "ping", "args": {}})
+        b = self._raw({"v": 1, "id": "ignored", "cmd": "ping", "args": {}})
+        self.assertEqual(a, b)
+        self.assertFalse(a.startswith('{"v"'), a)
+        self.assertEqual(json.loads(a), {"ok": True, "result": {"version": json.loads(a)["result"]["version"]}})
+
+
 class TestArgsTopLevelOnly(unittest.TestCase):
     """Request arguments are matched on their outermost keys only. Before,
     a key nested inside another argument's value was found first."""

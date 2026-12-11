@@ -446,6 +446,50 @@ done:
     return CMD_DONE;
 }
 
+/* --- hello --- Protocol handshake. Reports the protocol versions the daemon
+ * speaks and picks the highest one the client also lists in "versions"
+ * (default: the highest the daemon speaks). See lmux_dispatch_json for v2. */
+int cmd_hello(lmux_cmd_ctx *c) {
+    CMD_BEGIN
+    {
+        int protocol = LMUX_PROTOCOL_MAX;
+        const char *vs = json_find_key(args_json, "versions");
+        if (vs && *vs == '[') {
+            bool has[LMUX_PROTOCOL_MAX + 1] = {false};
+            for (const char *p = vs + 1; *p && *p != ']'; ) {
+                if (*p >= '0' && *p <= '9') {
+                    long n = strtol(p, (char **)&p, 10);
+                    if (n >= 1 && n <= LMUX_PROTOCOL_MAX) has[n] = true;
+                } else {
+                    p++;
+                }
+            }
+            protocol = 0;
+            for (int v = LMUX_PROTOCOL_MAX; v >= 1 && !protocol; v--)
+                if (has[v]) protocol = v;
+            if (!protocol) {
+                RESULT_SETF(
+                    "{\"ok\":false,\"error\":{\"code\":\"unsupported_version\","
+                    "\"message\":\"no common protocol version; the daemon speaks 1 and 2\"}}");
+                goto done;
+            }
+        }
+        RESULT_SETF(
+            "{\"ok\":true,\"result\":{\"protocol\":%d,\"versions\":[1,2],"
+            "\"server\":\"lmux\",\"version\":\"%s\",\"commands\":%zu,"
+            "\"capabilities\":[\"request-id\",\"events.after_seq\",\"control-mode\","
+            "\"pane.attach.fd\"%s]}}",
+            protocol, LMUX_VERSION, lmux_dispatch_names(NULL, 0),
+            lmux_http_server_port() > 0 ? ",\"http.logs\"" : "");
+        goto done;
+    }
+    CMD_SAVE;
+    return CMD_FALLTHROUGH;
+done:
+    CMD_SAVE;
+    return CMD_DONE;
+}
+
 /* --- health.live --- Process is responding. */
 int cmd_health_live(lmux_cmd_ctx *c) {
     CMD_BEGIN

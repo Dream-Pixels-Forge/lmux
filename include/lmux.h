@@ -37,6 +37,11 @@ extern "C" {
 /* Versioning                                                          */
 /* ------------------------------------------------------------------ */
 
+/* Highest wire-protocol version the daemon speaks. v1: {"cmd","args"} ->
+ * {"ok",...}. v2 adds an opt-in per-request "v" and "id" (see
+ * lmux_dispatch_json) and the "hello" handshake. */
+#define LMUX_PROTOCOL_MAX 2
+
 #define LMUX_VERSION_MAJOR 1
 #define LMUX_VERSION_MINOR 2
 #define LMUX_VERSION_PATCH 0

@@ -200,6 +200,7 @@ static const lmux_cmd_route cmd_table[] = {
     { "format", cmd_format },
     { "health.live", cmd_health_live },
     { "health.ready", cmd_health_ready },
+    { "hello", cmd_hello },
     { "help", cmd_help },
     { "hooks.add", cmd_hooks_add },
     { "hooks.list", cmd_hooks_list },
@@ -440,7 +441,7 @@ done:
 static bool is_readonly_cmd(const char *cmd) {
     /* Read-only commands: queries that don't mutate model state. */
     static const char *ro[] = {
-        "ping", "version", "capabilities",
+        "ping", "hello", "version", "capabilities",
         "health.live", "health.ready", "metrics",
         "workspace.list", "workspace.current", "workspace.focused",
         "workspace.count", "workspace.get_info",
@@ -507,7 +508,7 @@ static char *make_error_response(const char *type, const char *title,
     return resp;
 }
 
-char *lmux_dispatch_json(lmux_app *app, const char *json_request) {
+static char *dispatch_v1_json(lmux_app *app, const char *json_request) {
     if (!app || !json_request) {
         dispatch_fire_command_error(app, "", "invalid_request", "null request");
         return make_error_response("urn:lmux:invalid-request", "Invalid Request",
@@ -619,4 +620,83 @@ char *lmux_dispatch_json(lmux_app *app, const char *json_request) {
     }
     free(args_buf);
     return response;
+}
+
+/* ---- Protocol v2 --------------------------------------------------------
+ * Opt-in per request: {"v":2,"id":<string|integer>,"cmd":...,"args":{...}}.
+ * The reply is the v1 reply with "v":2 and the request's "id" put first:
+ *   {"v":2,"id":"r7","ok":true,"result":{...}}
+ * so a client can match replies to requests and tell versions apart. A
+ * request without "v" (or with "v":1) gets the v1 reply byte for byte, so
+ * existing clients are unaffected. */
+
+/* Prefix a reply object with "v":2 (and "id"). Takes ownership of `reply`. */
+static char *v2_wrap(char *reply, const char *id_json) {
+    if (!reply || reply[0] != '{') return reply;
+    size_t len = strlen(reply);
+    size_t extra = 16 + (id_json ? strlen(id_json) : 0);
+    char *out = malloc(len + extra);
+    if (!out) return reply;
+    bool empty = reply[1] == '}';
+    int n = id_json ? snprintf(out, extra, "{\"v\":2,\"id\":%s%s", id_json, empty ? "" : ",")
+                    : snprintf(out, extra, "{\"v\":2%s", empty ? "" : ",");
+    memcpy(out + n, reply + 1, len);              /* includes the NUL */
+    free(reply);
+    return out;
+}
+
+static char *v2_error(const char *id_json, const char *code, const char *message) {
+    char *r = make_error_response("urn:lmux:invalid-request", "Invalid Request",
+                                  code, message, NULL);
+    return v2_wrap(r, id_json);
+}
+
+char *lmux_dispatch_json(lmux_app *app, const char *json_request) {
+    if (!app || !json_request) return dispatch_v1_json(app, json_request);
+    const char *vv = json_find_toplevel_key(json_request, "v", NULL);
+    if (!vv) return dispatch_v1_json(app, json_request);
+
+    /* "id": a string (re-escaped) or an integer, echoed as given. */
+    char id_json[300] = {0};
+    const char *iv = json_find_toplevel_key(json_request, "id", NULL);
+    bool bad_id = false;
+    if (iv && *iv == '"') {
+        /* Up to 255 bytes, and short enough to echo escaped in id_json;
+         * a longer id is refused rather than cut into invalid JSON. */
+        char id[256];
+        const char *close = iv + 1;
+        while (*close && *close != '"') close += (*close == '\\' && close[1]) ? 2 : 1;
+        if ((size_t)(close - iv) > sizeof id ||
+            !lmux_json_decode_string(iv, id, sizeof id) ||
+            lmux_json_escaped_size(id) + 2 > sizeof id_json)
+            bad_id = true;
+        else
+            snprintf(id_json, sizeof id_json, "\"%s\"", lmux_json_esc(id));
+    } else if (iv) {
+        size_t k = (*iv == '-') ? 1 : 0;
+        while (iv[k] >= '0' && iv[k] <= '9' && k < 19) k++;
+        bool digits = k > (size_t)(*iv == '-');
+        char after = iv[k];
+        if (digits && (after == ',' || after == '}' || after == ' ' || after == '\t' ||
+                       after == '\n' || after == '\r')) {
+            memcpy(id_json, iv, k);
+            id_json[k] = 0;
+        } else {
+            bad_id = true;
+        }
+    }
+    const char *idp = id_json[0] ? id_json : NULL;
+
+    int v = 0;
+    if (*vv >= '0' && *vv <= '9') v = atoi(vv);
+    if (v == 1) return dispatch_v1_json(app, json_request);   /* explicit v1 */
+    if (v < 1 || v > LMUX_PROTOCOL_MAX) {
+        dispatch_fire_command_error(app, "", "unsupported_version", "protocol version must be 1 or 2");
+        return v2_error(idp, "unsupported_version", "protocol version must be 1 or 2");
+    }
+    if (bad_id) {
+        dispatch_fire_command_error(app, "", "invalid_request", "id must be a string (max 255 bytes) or an integer");
+        return v2_error(NULL, "invalid_request", "id must be a string (max 255 bytes) or an integer");
+    }
+    return v2_wrap(dispatch_v1_json(app, json_request), idp);
 }
