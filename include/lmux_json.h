@@ -51,12 +51,15 @@ bool lmux_json_extract_bool(const char *json, const char *key, bool *out);
  * Truncates cleanly (never mid-escape) when `cap` is too small. */
 char *lmux_json_escape(char *out, size_t cap, const char *in);
 
+/* Bytes lmux_json_escape needs to escape `in` whole, including the NUL. */
+size_t lmux_json_escaped_size(const char *in);
+
 /* Escape into a thread-local rotating buffer, so up to LMUX_JSON_ESC_SLOTS
  * results can be used in one printf-style call (the largest reply in
- * dispatch_command needs 9). Values longer than a slot are truncated cleanly.
- * Never returns NULL. */
+ * dispatch_command needs 9). Each slot grows to fit, so values are never
+ * truncated (unless memory runs out). A result stays valid until 16 more
+ * calls on the same thread. Never returns NULL. */
 #define LMUX_JSON_ESC_SLOTS     16
-#define LMUX_JSON_ESC_SLOT_SIZE 4096
 const char *lmux_json_esc(const char *in);
 
 #ifdef __cplusplus

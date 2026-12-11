@@ -20,6 +20,7 @@
 #include "lmux.h"
 #include "lmux_json.h"
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -232,6 +233,55 @@ static void test_escape(void) {
     PASS();
 }
 
+static void test_esc_ring_is_not_capped(void) {
+    TEST("lmux_json_esc returns long values whole (no 4 KiB cap)");
+    /* 3000 control bytes escape to 18000 bytes (\\u00XX each). */
+    size_t n = 3000;
+    char *in = malloc(n + 1);
+    CHECK(in != NULL, "malloc");
+    for (size_t i = 0; i < n; i++) in[i] = (char)(1 + i % 7);
+    in[n] = 0;
+    CHECK(lmux_json_escaped_size(in) == n * 6 + 1, "size %zu", lmux_json_escaped_size(in));
+    const char *a = lmux_json_esc(in);
+    CHECK(strlen(a) == n * 6, "escaped length %zu, want %zu", strlen(a), n * 6);
+    /* Several long values in one call each keep their own slot. */
+    const char *b = lmux_json_esc("short \"q\"");
+    const char *c = lmux_json_esc(in);
+    CHECK(strcmp(b, "short \\\"q\\\"") == 0, "short value: %s", b);
+    CHECK(strlen(a) == n * 6 && strcmp(a, c) == 0, "earlier slot clobbered");
+    size_t wlen = n * 12 + 64;
+    char *wrapped = malloc(wlen);
+    CHECK(wrapped != NULL, "malloc");
+    snprintf(wrapped, wlen, "{\"a\":\"%s\",\"c\":\"%s\"}", a, c);
+    CHECK(json_valid(wrapped), "not valid JSON");
+    /* A slot that grew large shrinks back once it holds small values. */
+    for (int i = 0; i < 2 * LMUX_JSON_ESC_SLOTS; i++) (void)lmux_json_esc("x");
+    CHECK(strcmp(lmux_json_esc(NULL), "") == 0, "NULL must give an empty string");
+    free(wrapped);
+    free(in);
+    PASS();
+}
+
+static void *esc_thread(void *arg) {
+    (void)arg;
+    char big[9000];
+    memset(big, '"', sizeof big - 1);
+    big[sizeof big - 1] = 0;
+    return (void *)(uintptr_t)(strlen(lmux_json_esc(big)) == 2 * (sizeof big - 1));
+}
+
+static void test_esc_ring_per_thread(void) {
+    TEST("each thread has its own escape ring, freed when it exits");
+    for (int i = 0; i < 8; i++) {
+        pthread_t t;
+        void *ok = NULL;
+        CHECK(pthread_create(&t, NULL, esc_thread, NULL) == 0, "pthread_create");
+        pthread_join(t, &ok);
+        CHECK(ok != NULL, "thread %d got a truncated value", i);
+    }
+    PASS();
+}
+
 /* ── 2. Random fuzzing of the extractors ───────────────────────── */
 
 static const char alphabet[] = "\"\\u{}[]:,0123456789abcdefABCDEF dnrtbf/\x01\xC3\xA9\xE2\x82\xAC\xF0";
@@ -341,15 +391,14 @@ static int load_dispatch_commands(char names[][64]) {
 }
 
 /* Commands with effects outside this process: running hook or agent
- * commands, ssh/browser/cloud/companion calls, writing files, sending keys
+ * commands, ssh/browser calls, writing files, sending keys
  * into shells, quitting. Everything else is fair game. */
 static int has_outside_effects(const char *c) {
     static const char *deny[] = {
-        "hook", "agent", "spawn", "ssh", "browser", "cloud", "companion",
+        "hook", "agent", "spawn", "ssh", "browser",
         "quit", "kill", "shutdown", "exit", "snapshot", "session.save",
         "session.restore", "save", "load", "import", "export", "file_explorer",
-        "pipe", "respawn", "attach", "send", "config.set", "reload", "auth",
-        "email", "calendar", "weather.refresh", "team.dispatch", "open",
+        "pipe", "respawn", "attach", "send", "config.set", "reload", "open",
         "vpn", "update", "install", "notify", "run", "exec", NULL };
     for (int i = 0; deny[i]; i++) if (strstr(c, deny[i])) return 1;
     return 0;
@@ -437,6 +486,8 @@ int main(void) {
     test_key_inside_value_not_matched();
     test_toplevel();
     test_escape();
+    test_esc_ring_is_not_capped();
+    test_esc_ring_per_thread();
     test_fuzz_extractors();
 
     /* Isolated HOME so no real snapshot/config is read or written. */

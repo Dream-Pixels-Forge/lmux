@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -233,9 +234,72 @@ char *lmux_json_escape(char *out, size_t cap, const char *in) {
     return out;
 }
 
+size_t lmux_json_escaped_size(const char *in) {
+    size_t n = 1;                               /* terminating NUL */
+    if (!in) return n;
+    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
+        switch (*p) {
+        case '"': case '\\': case '\n': case '\r': case '\t': case '\b': case '\f':
+            n += 2; break;
+        default:
+            n += (*p < 0x20 || *p == 0x7F) ? 6 : 1;
+        }
+    }
+    return n;
+}
+
+/* Per-thread ring of LMUX_JSON_ESC_SLOTS heap buffers, each grown to fit
+ * the value it holds. They used to be fixed 4 KiB arrays, which cut any
+ * value whose escaped form passed 4 KiB (a 2 KiB clipboard entry of
+ * control characters is 12 KiB escaped). The ring is freed when its
+ * thread exits (socket client threads come and go). */
+typedef struct {
+    char  *buf[LMUX_JSON_ESC_SLOTS];
+    size_t cap[LMUX_JSON_ESC_SLOTS];
+    unsigned idx;
+} esc_ring;
+
+static pthread_key_t  esc_key;
+static pthread_once_t esc_once = PTHREAD_ONCE_INIT;
+static bool           esc_key_ok;
+
+static void esc_ring_free(void *p) {
+    esc_ring *r = p;
+    for (size_t i = 0; i < LMUX_JSON_ESC_SLOTS; i++) free(r->buf[i]);
+    free(r);
+}
+
+static void esc_key_init(void) {
+    esc_key_ok = pthread_key_create(&esc_key, esc_ring_free) == 0;
+}
+
+#define ESC_SLOT_MIN   4096                /* first allocation per slot   */
+#define ESC_SLOT_KEEP  (256 * 1024)        /* shrink back above this size */
+
 const char *lmux_json_esc(const char *in) {
-    static _Thread_local char bufs[LMUX_JSON_ESC_SLOTS][LMUX_JSON_ESC_SLOT_SIZE];
-    static _Thread_local unsigned idx;
-    char *b = bufs[idx++ % LMUX_JSON_ESC_SLOTS];
-    return lmux_json_escape(b, sizeof bufs[0], in);
+    pthread_once(&esc_once, esc_key_init);
+    esc_ring *r = esc_key_ok ? pthread_getspecific(esc_key) : NULL;
+    if (!r) {
+        r = calloc(1, sizeof *r);
+        if (!r || !esc_key_ok || pthread_setspecific(esc_key, r) != 0) {
+            free(r);
+            return "";
+        }
+    }
+    unsigned i = r->idx++ % LMUX_JSON_ESC_SLOTS;
+    size_t need = lmux_json_escaped_size(in);
+    size_t want = need < ESC_SLOT_MIN ? ESC_SLOT_MIN : need;
+    /* Grow to fit; give a huge slot back once it holds small values again. */
+    if (need > r->cap[i] || (r->cap[i] > ESC_SLOT_KEEP && want <= ESC_SLOT_KEEP)) {
+        char *nb = realloc(r->buf[i], want);
+        if (nb) {
+            r->buf[i] = nb;
+            r->cap[i] = want;
+        } else if (!r->buf[i]) {
+            return "";
+        }
+        /* On realloc failure the old buffer stays: the value is cut
+         * cleanly at its size, as it always was. */
+    }
+    return lmux_json_escape(r->buf[i], r->cap[i], in);
 }

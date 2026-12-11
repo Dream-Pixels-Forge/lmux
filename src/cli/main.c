@@ -16,7 +16,7 @@
  *   lmux help                           # show help
  *   lmux version                        # show version
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE      /* SO_PEERCRED, struct ucred (implies POSIX 2008) */
 
 
 #include "lmux.h"
@@ -75,17 +75,32 @@ static int connect_socket(const char *path) {
         fprintf(stderr, "lmux: socket() failed: %s\n", strerror(errno));
         return -1;
     }
-/* Set FD_CLOEXEC so the socket is not inherited by forked processes */
-fcntl(fd, F_SETFD, FD_CLOEXEC);
+    /* Set FD_CLOEXEC so the socket is not inherited by forked processes */
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
 
-/* Original code continues */
-memset(&addr, 0, sizeof addr);
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, path, sizeof addr.sun_path - 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
         fprintf(stderr, "lmux: connect(%s) failed: %s\n",
                 path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    /* Only talk to a daemon run by this user. Without XDG_RUNTIME_DIR the
+     * default socket is /tmp/lmux.sock, which another local user could
+     * create first and then receive our send-keys payloads. The daemon
+     * already checks its peers the same way (SO_PEERCRED). */
+    struct ucred cred;
+    socklen_t cred_len = sizeof cred;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0) {
+        fprintf(stderr, "lmux: cannot check who owns %s: %s\n", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (cred.uid != getuid()) {
+        fprintf(stderr, "lmux: refusing %s: it is served by uid %u, not you (uid %u)\n",
+                path, (unsigned)cred.uid, (unsigned)getuid());
         close(fd);
         return -1;
     }
@@ -950,13 +965,6 @@ static char *build_json_command(int argc, char **argv) {
             }
         }
     }
-    /* auth */
-    else if (strcmp(cmd, "auth") == 0 ||
-             strcmp(cmd, "auth_status") == 0 ||
-             strcmp(cmd, "auth_login") == 0 ||
-             strcmp(cmd, "auth_logout") == 0) {
-        /* args: {} — args_len stays 0 */
-    }
     /* clear-history — no args */
     else if (strcmp(cmd, "clear_history") == 0) {
         /* args: {} — args_len stays 0 */
@@ -1638,10 +1646,10 @@ static void sse_sigint_handler(int sig) {
     (void)sig;
     sse_stream_stop = 1;
 }
-static int sse_stream_logs(const char *socket_path) {
-    (void)socket_path; /* unused, but kept for future use */
-
-    /* Connect to HTTP server on localhost:8080 */
+static int sse_stream_logs(int port, const char *token) {
+    /* Connect to the daemon's HTTP log server on 127.0.0.1:<port>. The
+     * port and token came from the `logs --follow` reply over the
+     * owner-only Unix socket. */
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         fprintf(stderr, "lmux: failed to create socket: %s\n", strerror(errno));
@@ -1650,7 +1658,7 @@ static int sse_stream_logs(const char *socket_path) {
 
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(8080);
+    addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
 
     if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -1661,12 +1669,15 @@ static int sse_stream_logs(const char *socket_path) {
     }
 
     /* Send HTTP GET request for SSE endpoint */
-    const char *request = "GET /api/logs/stream HTTP/1.1\r\n"
-                          "Host: 127.0.0.1:8080\r\n"
-                          "Accept: text/event-stream\r\n"
-                          "Cache-Control: no-cache\r\n"
-                          "Connection: keep-alive\r\n"
-                          "\r\n";
+    char request[512];
+    snprintf(request, sizeof request,
+             "GET /api/logs/stream HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%d\r\n"
+             "Authorization: Bearer %s\r\n"
+             "Accept: text/event-stream\r\n"
+             "Cache-Control: no-cache\r\n"
+             "Connection: keep-alive\r\n"
+             "\r\n", port, token);
     if (write(sock, request, strlen(request)) < 0) {
         fprintf(stderr, "lmux: failed to send request: %s\n", strerror(errno));
         close(sock);
@@ -1900,6 +1911,18 @@ int main(int argc, char **argv) {
 
     /* Daemon mode: start headless lmux with socket server. */
     if (strcmp(command, "daemon") == 0) {
+        int http_port = 0;
+        const char *env_port = getenv("LMUX_HTTP_PORT");
+        if (env_port && *env_port) http_port = atoi(env_port);
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--http-port") == 0 && i + 1 < argc) {
+                http_port = atoi(argv[++i]);
+            }
+        }
+        if (http_port < 0 || http_port > 65535) {
+            fprintf(stderr, "lmux: --http-port must be 1-65535 (0 = off)\n");
+            return 1;
+        }
         printf("Starting lmux daemon on %s...\n", socket_path);
         fflush(stdout);
         /* Detach from terminal session so SIGTERM from controlling terminal
@@ -1948,9 +1971,15 @@ int main(int argc, char **argv) {
             lmux_app_free(app);
             return 1;
         }
-        /* Start HTTP server for SSE log streaming. */
-        if (lmux_http_server_start(app, 8080) != 0) {
-            fprintf(stderr, "lmux: failed to start HTTP server\n");
+        /* Optional HTTP log server (off by default). It used to start on
+         * 127.0.0.1:8080 with every daemon, unauthenticated, which let any
+         * local user read the logs and took the port most dev servers use. */
+        if (http_port > 0) {
+            if (lmux_http_server_start(app, http_port) != 0) {
+                fprintf(stderr, "lmux: failed to start HTTP log server on 127.0.0.1:%d\n", http_port);
+            } else {
+                printf("HTTP log server on 127.0.0.1:%d (token: lmux http.info)\n", http_port);
+            }
         }
         printf("lmux daemon ready. PID=%d\n", getpid());
         fflush(stdout);
@@ -2073,10 +2102,18 @@ int main(int argc, char **argv) {
     if (is_logs_follow) {
         /* Check if response indicates SSE endpoint */
         const char *sse_endpoint = strstr(response, "\"sse_endpoint\":\"/api/logs/stream\"");
-        if (sse_endpoint) {
+        int http_port = 0;
+        char http_token[128] = {0};
+        if (sse_endpoint &&
+            lmux_json_extract_int(response, "http_port", &http_port) && http_port > 0 &&
+            lmux_json_extract_string(response, "http_token", http_token, sizeof http_token)) {
             free(response);
             free(json_request);
-            return sse_stream_logs(socket_path);
+            return sse_stream_logs(http_port, http_token);
+        }
+        if (strstr(response, "\"follow_unavailable\"")) {
+            fprintf(stderr, "lmux: logs --follow needs the HTTP log server; "
+                            "start the daemon with --http-port N (or LMUX_HTTP_PORT=N)\n");
         }
     }
 
