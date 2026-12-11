@@ -68,6 +68,41 @@ static void test_get_unknown_command(void) {
     PASS();
 }
 
+/* Every command the registry advertises (list-commands, --help) must have a
+ * handler in the dispatch table, and the table must be sorted for bsearch. */
+static void test_registry_commands_are_routed(void) {
+    TEST("every registry command has a dispatch handler");
+    size_t count = 0;
+    const lmux_cmd_entry *entries = lmux_registry_all(&count);
+    /* Handled outside dispatch_command: the server answers pane.attach itself
+     * (it passes an fd over SCM_RIGHTS). */
+    static const char *outside[] = { "pane.attach", NULL };
+    for (size_t i = 0; i < count; i++) {
+        bool skip = false;
+        for (int k = 0; outside[k]; k++) skip |= strcmp(entries[i].name, outside[k]) == 0;
+        if (skip) continue;
+        if (!lmux_dispatch_has(entries[i].name)) {
+            printf("FAIL: %s is listed but has no handler\n", entries[i].name);
+            tests_fail++;
+            return;
+        }
+    }
+    PASS();
+}
+
+static void test_dispatch_table_sorted(void) {
+    TEST("dispatch table is sorted and has no duplicate names");
+    const char *names[512];
+    size_t n = lmux_dispatch_names(names, 512);
+    ASSERT(n > 100 && n <= 512, "unexpected dispatch table size");
+    for (size_t i = 1; i < n; i++) {
+        ASSERT(strcmp(names[i - 1], names[i]) < 0, "table out of order or duplicate");
+    }
+    ASSERT(!lmux_dispatch_has("does-not-exist") && !lmux_dispatch_has(NULL),
+           "unknown names must not route");
+    PASS();
+}
+
 /* ──────────────────────────────────────────────
  * Main
  * ────────────────────────────────────────────── */
@@ -80,6 +115,8 @@ int main(void) {
     test_get_known_command();
     test_get_list_commands();
     test_get_unknown_command();
+    test_registry_commands_are_routed();
+    test_dispatch_table_sorted();
 
     printf("\n=================================\n");
     printf("Tests: %d passed, %d failed, %d total\n\n",

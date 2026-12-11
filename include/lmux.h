@@ -756,6 +756,12 @@ void lmux_server_serve_client(lmux_app *app, int client_fd);
 #endif
 char *lmux_dispatch_json(lmux_app *app, const char *json_request);
 
+/* True if `name` has a handler in the dispatch table. */
+bool lmux_dispatch_has(const char *name);
+/* Copy up to `cap` routed command names (sorted) into `out`; returns the
+ * total number of names. */
+size_t lmux_dispatch_names(const char **out, size_t cap);
+
 /* ------------------------------------------------------------------ */
 /* Session auto-save/restore                                            */
 /* ------------------------------------------------------------------ */

@@ -363,30 +363,16 @@ static void test_dispatch_outputs_valid_json(lmux_app *app) {
     PASS();
 }
 
-/* Every command name the dispatcher matches, read from the source so a new
- * handler is covered automatically. The unit runner executes from the repo
- * root. Returns the count (0 if the source is not reachable). */
+/* Every command name the dispatcher routes, read from its table so a new
+ * handler is covered automatically. Returns the count. */
 #define MAX_CMDS 512
 static int load_dispatch_commands(char names[][64]) {
-    FILE *f = fopen("src/core/model.c", "r");
-    if (!f) return 0;
-    static char line[4096];
+    static const char *routed[MAX_CMDS];
+    size_t total = lmux_dispatch_names(routed, MAX_CMDS);
     int n = 0;
-    while (fgets(line, sizeof line, f) && n < MAX_CMDS) {
-        for (char *p = line; (p = strstr(p, "strcmp(cmd, \"")) != NULL; ) {
-            p += 13;
-            char *q = strchr(p, '"');
-            if (!q || q - p >= 63) break;
-            char name[64];
-            memcpy(name, p, (size_t)(q - p));
-            name[q - p] = 0;
-            int dup = 0;
-            for (int i = 0; i < n; i++) if (!strcmp(names[i], name)) { dup = 1; break; }
-            if (!dup && n < MAX_CMDS) strcpy(names[n++], name);
-            p = q;
-        }
+    for (size_t i = 0; i < total && i < MAX_CMDS; i++) {
+        if (strlen(routed[i]) < 64) strcpy(names[n++], routed[i]);
     }
-    fclose(f);
     return n;
 }
 
@@ -408,7 +394,7 @@ static void test_every_command_replies_valid_json(lmux_app *app) {
     TEST("every command replies valid JSON for hostile string arguments");
     static char names[MAX_CMDS][64];
     int n = load_dispatch_commands(names);
-    CHECK(n > 150, "found only %d command names in src/core/model.c", n);
+    CHECK(n > 150, "found only %d routed command names", n);
     /* Values that break naive JSON building or format strings. */
     static char longv[3200];
     memset(longv, '"', 1500);
