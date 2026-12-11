@@ -7772,6 +7772,123 @@ class TestAgentHooksEndToEnd(unittest.TestCase):
     def test_pi_extension(self):
         self._run("pi")
 
+
+class TestAgentFallback(unittest.TestCase):
+    """Agents without hooks: OSC notifications and inferred state."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+        cls.sock = _daemon.socket_path
+
+    def _pane(self, command):
+        ws = int(self.c.workspace_create(_unique("fallback-ws"))["id"])
+        return self.c.assert_ok("surface.split", {"workspace_id": str(ws), "direction": "v",
+                                                  "command": command})["id"]
+
+    def _fake_agent(self, name="goose", **opts):
+        d = Path(tempfile.mkdtemp(prefix="lmux-tui-agent-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        script = d / name
+        shutil.copy(_REPO_ROOT / "tests" / "fake_tui_agent.py", script)
+        extra = " ".join(f"--{k} {v}" for k, v in opts.items())
+        return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {extra}"
+
+    def _states(self, tap, pane):
+        with tap._lock:
+            return [e["data"] for e in tap.events
+                    if e.get("name") == "agent.state" and e["data"].get("pane_id") == pane]
+
+    def test_osc_notification_becomes_a_pane_notification(self):
+        tap = _EventTap(self.sock)
+        try:
+            pane = self._pane("/bin/sh -c 'printf \"\\033]9;build finished\\007\"; sleep 5'")
+            d = tap.wait_for("notification.created",
+                             lambda d: d.get("pane_id") == pane, timeout=5)
+            self.assertIsNotNone(d, "no notification for OSC 9")
+            self.assertEqual(d["text"], "build finished")
+            self.assertEqual(d["source"], "osc")
+            n = self.c.notification_list()
+            self.assertIn("build finished", [x["text"] for x in n])
+            # A plain shell is not an agent: no state is inferred.
+            time.sleep(0.8)
+            self.assertEqual(self._states(tap, pane), [])
+        finally:
+            tap.close()
+
+    def test_osc_777_notification(self):
+        tap = _EventTap(self.sock)
+        try:
+            pane = self._pane("/bin/sh -c 'printf \"\\033]777;notify;Codex;needs approval\\007\"; sleep 5'")
+            d = tap.wait_for("notification.created",
+                             lambda d: d.get("pane_id") == pane, timeout=5)
+            self.assertIsNotNone(d)
+            self.assertEqual(d["text"], "Codex: needs approval")
+        finally:
+            tap.close()
+
+    def test_hookless_agent_state_is_inferred(self):
+        tap = _EventTap(self.sock)
+        try:
+            pane = self._pane(self._fake_agent())
+            blocked = tap.wait_for("agent.state",
+                                   lambda d: d.get("pane_id") == pane and d.get("state") == "blocked",
+                                   timeout=10)
+            self.assertIsNotNone(blocked, f"never blocked: {self._states(tap, pane)}")
+            self.assertEqual(blocked["agent"], "goose")
+            self.assertEqual(blocked["source"], "heuristic")
+            self.assertIn("approve", blocked["reason"])
+            # Stays blocked while nobody answers.
+            time.sleep(2.5)
+            self.assertEqual(self.c.assert_ok("agent.states", {"pane_id": str(pane)})
+                             ["agents"][0]["state"], "blocked")
+            self.c.assert_ok("surface.send_text", {"pane_id": str(pane), "text": "y\n"})
+            done = tap.wait_for("agent.state",
+                                lambda d: d.get("pane_id") == pane and d.get("state") == "done",
+                                timeout=15)
+            self.assertIsNotNone(done, f"never done: {self._states(tap, pane)}")
+            states = [d["state"] for d in self._states(tap, pane)]
+            seq = [s for i, s in enumerate(states) if i == 0 or s != states[i - 1]]
+            if seq and seq[0] == "idle":
+                seq = seq[1:]
+            self.assertEqual(seq, ["working", "blocked", "working", "idle", "done"], states)
+        finally:
+            tap.close()
+
+    def test_npm_agent_under_node_is_recognised(self):
+        d = Path(tempfile.mkdtemp(prefix="lmux-npm-agent-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        pkg = d / "node_modules" / "@google" / "gemini-cli" / "dist"
+        pkg.mkdir(parents=True)
+        (pkg / "index.js").write_text("process.stdout.write('ready> '); setTimeout(() => {}, 4000);\n")
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        tap = _EventTap(self.sock)
+        try:
+            pane = self._pane(f"node {shlex.quote(str(pkg / 'index.js'))}")
+            d = tap.wait_for("agent.state", lambda d: d.get("pane_id") == pane, timeout=5)
+            self.assertIsNotNone(d)
+            self.assertEqual(d["agent"], "gemini")
+        finally:
+            tap.close()
+
+    def test_hook_reports_switch_the_fallback_off(self):
+        tap = _EventTap(self.sock)
+        try:
+            pane = self._pane(self._fake_agent(busy=0.5, quiet=4))
+            self.c.assert_ok("agent.report", {"pane_id": str(pane), "state": "working",
+                                              "agent": "goose", "reason": "from hook"})
+            self.assertIsNotNone(tap.wait_for(
+                "agent.state", lambda d: d.get("pane_id") == pane and d.get("source") == "hook"))
+            n = len(self._states(tap, pane))
+            time.sleep(3)  # the fake goes quiet and asks for attention
+            later = self._states(tap, pane)[n:]
+            self.assertEqual(later, [], "the fallback overrode a hook report")
+            got = self.c.assert_ok("agent.states", {"pane_id": str(pane)})["agents"][0]
+            self.assertEqual((got["state"], got["source"]), ("working", "hook"))
+        finally:
+            tap.close()
+
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never
     # unlink a socket that still answers, it may belong to a live runner.

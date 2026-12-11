@@ -136,8 +136,10 @@ shell while the daemon is reachable; it renders the daemon's panes.
 - `agent.spawn` starts an agent command in a new pane and tracks it;
   `agent.hibernate` / `agent.resume` stop and restart it.
 - Agents signal through OSC 9/99/777 escape sequences or `lmux
-  notification.create`. The GUI sidebar marks a workspace as unread or
-  waiting from those notifications.
+  notification.create`. The daemon reads OSC notifications from each pane's
+  output and raises them as notifications pinned to that pane
+  (`notification.created` with `"source":"osc"`). The GUI sidebar marks a
+  workspace as unread or waiting from those notifications.
 - **Agent state.** Each pane carries an agent state: starting, working,
   blocked, idle, done or failed (`src/core/agent_state.c`). An agent's hooks
   run `lmux agent report <state>` inside the pane, which targets
@@ -157,8 +159,16 @@ shell while the daemon is reachable; it renders the daemon's panes.
   (a plugin file only when it carries lmux's marker line).
   The hook command is a no-op outside an lmux pane and always exits 0 with
   no output. Codex runs new hooks only once the user trusts them in Codex.
-- Not yet: a heuristic fallback for agents without hooks, and the GUI
-  sidebar showing each agent's state. Both are the rest of Phase 2.
+- **Fallback without hooks.** When a known agent (claude, codex, gemini,
+  opencode, pi, aider, goose, ... or an npm-installed one under node/bun) is
+  a pane's foreground process and no hook has reported, the daemon infers
+  its state: output that is not just the echo of typing means working, an
+  OSC notification means blocked until the user types, two quiet seconds
+  mean idle, and leaving the foreground means done. These states carry
+  `"source":"heuristic"`; the first hook report on a pane switches the
+  fallback off for it. The pty reader only records times (it can run under
+  the read lock); `pane_agent_tick()` acts on them under the write lock.
+- Not yet: the GUI sidebar showing each agent's state (rest of Phase 2).
 
 ## Security boundary
 

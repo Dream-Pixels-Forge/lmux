@@ -183,6 +183,10 @@ void pane_osc133_feed(lmux_pane *p, const char *data, size_t n) {
     /* Feed the chunk once; the parser maintains state across calls
      * and may complete multiple sequences per chunk. */
     lmux_osc_parser_feed(p->osc, data, n, &text, &waiting);
+    /* An OSC 9/99/777 notification (an agent asking for attention). Only
+     * the last one completed in this chunk is reported by the parser. */
+    if (text && text[0] && !lmux_osc_parser_last_was_osc133(p->osc))
+        pane_agent_note_osc(p, text, waiting);
     /* Drain all completed OSC 133 markers from the parser's queue. */
     char marker[32];
     while (lmux_osc_parser_pop_133(p->osc, marker)) {
@@ -234,7 +238,9 @@ void pane_osc133_feed(lmux_pane *p, const char *data, size_t n) {
         } else if (m == 'D') {
             int code = 0;
             bool had_digits = false;
-            for (size_t i = 1; i < mlen; i++) {
+            /* "D0" (lmux's form) or "D;0" (FinalTerm / most shells). */
+            size_t start = (mlen > 1 && marker[1] == ';') ? 2 : 1;
+            for (size_t i = start; i < mlen; i++) {
                 if (marker[i] >= '0' && marker[i] <= '9') {
                     code = code * 10 + (marker[i] - '0');
                     had_digits = true;
@@ -407,6 +413,7 @@ void pane_pump_output(lmux_pane *p, size_t max) {
         r = read(p->pty_fd, chunk, sizeof chunk);
         if (r <= 0) break;
         pane_scrollback_append(p, chunk, (size_t)r);
+        pane_agent_note_output(p);
         pane_osc133_feed(p, chunk, (size_t)r);   /* ISS-0037 */
         pane_view_write(p, chunk, (size_t)r);
         total += (size_t)r;
@@ -444,6 +451,7 @@ void pane_view_pump_input(lmux_pane *p) {
         ssize_t r = read(p->view_fd, buf, sizeof buf);
         if (r > 0) {
             if (p->pty_fd >= 0 && !p->pty_eof) pane_write_all(p->pty_fd, buf, (size_t)r);
+            pane_agent_note_input(p);
             continue;
         }
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
@@ -1001,6 +1009,7 @@ static void pane_send_keys_one(lmux_pane *p, const char *keys) {
         }
     }
     ssize_t n = write(p->pty_fd, keys, strlen(keys));
+    pane_agent_note_input(p);
     if (n < 0) {
     } else {
     }

@@ -60,6 +60,8 @@ struct lmux_osc_parser {
     char  meta[256];
     size_t meta_len;
     size_t text_off;  /* index in buf where the text portion starts */
+    bool  split;      /* the meta/text ';' of OSC 99 / 777 was seen */
+    int   ps;         /* selector of the sequence being collected */
 
     /* OSC 133 completion queue (ISS-0037). The parser may complete
      * multiple sequences in a single feed call; the caller drains
@@ -98,6 +100,8 @@ static void osc_reset(lmux_osc_parser *p) {
     p->len       = 0;
     p->meta_len  = 0;
     p->text_off  = 0;
+    p->split     = false;
+    p->ps        = 0;
     p->waiting   = false;
     p->last_was_osc133_valid = false;
 }
@@ -105,33 +109,35 @@ static void osc_reset(lmux_osc_parser *p) {
 static void osc_finish(lmux_osc_parser *p, const char **out_text,
                        bool *out_waiting) {
     p->buf[p->len] = 0;
-    /* NUL-terminate the meta portion. */
-    if (p->text_off > 0) {
-        p->buf[p->text_off - 1] = 0; /* overwrite the separator ';' */
+    p->meta[p->meta_len < sizeof p->meta ? p->meta_len : sizeof p->meta - 1] = 0;
+    char *text = p->buf + p->text_off;
+    /* OSC 99 meta: 'i' means waiting-for-input. */
+    if (p->ps == 99) {
+        for (size_t i = 0; i < p->meta_len; i++)
+            if (p->meta[i] == 'i') { p->waiting = true; break; }
     }
-    /* Parse the meta (OSC 99): look for 'i' to mean waiting-for-input. */
-    if (p->meta_len > 0) {
-        for (size_t i = 0; i < p->meta_len; i++) {
-            if (p->meta[i] == 'i') {
-                p->waiting = true;
-                break;
-            }
+    if (p->ps == 777) {
+        /* rxvt: 777 ; notify ; <title> ; <body>. Anything but notify is
+         * some other extension, not a notification. Show "title: body". */
+        if (!p->split || strcmp(p->meta, "notify") != 0) { *out_text = NULL; return; }
+        char *semi = strchr(text, ';');
+        if (semi && p->len + 2 < sizeof p->buf) {
+            memmove(semi + 2, semi + 1, strlen(semi + 1) + 1);
+            semi[0] = ':';
+            semi[1] = ' ';
+            p->len += 1;
         }
     }
-    /*
-     * If text_off is 0 the ps separator (';') was consumed without
-     * accumulating body bytes at an offset — the whole buffer is the
-     * text (OSC 9/133 style). Otherwise the buffer layout is
-     * [meta ';' body...]: NUL-terminate just past the separator so
-     * the body starts at buf[text_off]. */
-    if (p->text_off == 0) {
-        *out_text   = p->buf;
-        *out_waiting = p->waiting;
-    } else {
-        p->buf[p->text_off] = 0;
-        *out_text   = p->buf + p->text_off;
-        *out_waiting = p->waiting;
+    if (p->ps == 9) {
+        /* ConEmu / Windows Terminal reuse OSC 9 for commands: "4;1;50" is
+         * a progress bar, not a notification. Those bodies start with a
+         * number and a ';'. */
+        const char *d = text;
+        while (*d >= '0' && *d <= '9') d++;
+        if (d != text && (*d == ';' || *d == 0)) { *out_text = NULL; return; }
     }
+    *out_text    = text;
+    *out_waiting = p->waiting;
 }
 
 bool lmux_osc_parser_feed(lmux_osc_parser *p, const char *bytes, size_t n,
@@ -173,6 +179,7 @@ bool lmux_osc_parser_feed(lmux_osc_parser *p, const char *bytes, size_t n,
                 /* Determine which ps we have. */
                 int ps = atoi(p->buf);
                 if (ps == 9 || ps == 99 || ps == 777 || ps == 133) {
+                    p->ps = ps;
                     /* Record whether this sequence is an OSC 133
                      * shell-integration marker (ISS-0037) so a caller
                      * feeding pty output can distinguish 133 completions
@@ -266,14 +273,15 @@ bool lmux_osc_parser_feed(lmux_osc_parser *p, const char *bytes, size_t n,
                     }
                 }
                 /* Continue processing remaining bytes in buffer. */
-            } else if (c == ';' && p->text_off == 0) {
-                /* OSC 99 separator between meta and text. Move what
-                 * we have so far into the meta buffer. */
-                if (p->len < sizeof(p->meta)) {
-                    memcpy(p->meta, p->buf, p->len);
-                    p->meta_len = p->len;
-                }
-                p->text_off = p->len + 1;  /* point past the ';' */
+            } else if (c == ';' && !p->split && (p->ps == 99 || p->ps == 777)) {
+                /* Separator between meta and text (OSC 99 / 777). Copy
+                 * the meta aside; the text follows in buf from here
+                 * (the ';' itself is not stored). */
+                size_t m = p->len < sizeof(p->meta) - 1 ? p->len : sizeof(p->meta) - 1;
+                memcpy(p->meta, p->buf, m);
+                p->meta_len = m;
+                p->text_off = p->len;
+                p->split = true;
             } else {
                 if (p->len < sizeof(p->buf) - 1) {
                     p->buf[p->len++] = c;
@@ -311,5 +319,7 @@ bool lmux_osc_parser_feed(lmux_osc_parser *p, const char *bytes, size_t n,
             break;
         }
     }
-    return any_completed;
+    /* A sequence that completed but is not a notification (OSC 9 progress,
+     * OSC 777 other than notify) leaves out_text NULL: report no result. */
+    return any_completed && *out_text != NULL;
 }

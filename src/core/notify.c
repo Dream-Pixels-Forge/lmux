@@ -45,6 +45,32 @@ void lmux_workspace_notify(lmux_workspace *ws, const char *text, bool waiting) {
              ws->id, text, waiting);
 }
 
+/* A notification raised for `ws` (or app-wide), optionally pinned to the
+ * pane that raised it. Used by notification.create and by OSC 9/99/777
+ * sequences an agent prints. `source` names where it came from ("api",
+ * "osc") in the notification.created event. */
+void lmux_pane_notify(lmux_app *app, lmux_pane *p, lmux_workspace *ws,
+                      const char *text, bool waiting, const char *source) {
+    if (!app || !text) return;
+    if (!ws && p) ws = p->owner;
+    if (ws) lmux_workspace_notify(ws, text, waiting);
+    else    lmux_notify(app, text, waiting);
+    lmux_notification *created = app->notifications.len
+        ? app->notifications.items[app->notifications.len - 1] : NULL;
+    if (created && p) created->pane_id = p->id;
+    /* Desktop notification for waiting (agent-input-required) alerts */
+    if (waiting) lmux_desktop_notify("lmux", text);
+    lmux_event_push(app, "notification.created", "notification",
+        "\"seq\":%llu,\"text\":\"%s\",\"waiting\":%s,"
+        "\"workspace_id\":\"%s\",\"pane_id\":%u,\"source\":\"%s\"",
+        (unsigned long long)app->notify_seq,
+        lmux_json_esc(text),
+        waiting ? "true" : "false",
+        lmux_json_esc(created ? created->workspace_id : ""),
+        created ? (unsigned)created->pane_id : 0u,
+        lmux_json_esc(source ? source : ""));
+}
+
 size_t lmux_notification_count(lmux_app *app) {
     return app ? app->notifications.len : 0;
 }

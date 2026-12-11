@@ -26,6 +26,11 @@ bool lmux_agent_state_parse(const char *name, lmux_agent_state *out) {
     return false;
 }
 
+static const char *agent_source_name(int src) {
+    return src == LMUX_AGENT_SRC_HOOK ? "hook"
+         : src == LMUX_AGENT_SRC_HEURISTIC ? "heuristic" : "none";
+}
+
 /* Set a pane's agent state. Emits "agent.state" when the state, agent or
  * reason changes. Returns true if anything changed. */
 bool pane_set_agent_state(lmux_app *app, lmux_pane *p, lmux_agent_state s,
@@ -49,10 +54,12 @@ bool pane_set_agent_state(lmux_app *app, lmux_pane *p, lmux_agent_state s,
     p->agent_state = s;
     lmux_event_push(app, "agent.state", "agent",
         "\"pane_id\":%u,\"workspace_id\":%u,\"surface_id\":%u,\"agent\":\"%s\","
-        "\"state\":\"%s\",\"prev\":\"%s\",\"reason\":\"%s\",\"since_ms\":%ld",
+        "\"state\":\"%s\",\"prev\":\"%s\",\"reason\":\"%s\",\"since_ms\":%ld,"
+        "\"source\":\"%s\"",
         p->id, p->owner ? p->owner->id : 0, p->surface ? p->surface->id : 0,
         lmux_json_esc(p->agent_name), lmux_agent_state_name(s),
-        lmux_agent_state_name(prev), lmux_json_esc(p->agent_reason), p->agent_since_ms);
+        lmux_agent_state_name(prev), lmux_json_esc(p->agent_reason), p->agent_since_ms,
+        agent_source_name(p->agent_source));
     return true;
 }
 
@@ -95,6 +102,7 @@ int cmd_agent_report(lmux_cmd_ctx *c) {
             goto done;
         }
         lmux_agent_state prev = (lmux_agent_state)p->agent_state;
+        p->agent_source = LMUX_AGENT_SRC_HOOK;   /* hooks override the fallback */
         bool changed = pane_set_agent_state(app, p, s, agent, reason, session);
         RESULT_SETF("{\"ok\":true,\"result\":{\"pane_id\":%u,\"state\":\"%s\",\"prev\":\"%s\",\"changed\":%s}}",
                     p->id, lmux_agent_state_name(s), lmux_agent_state_name(prev),
@@ -141,11 +149,11 @@ int cmd_agent_states(lmux_cmd_ctx *c) {
                     if (filter && p->agent_state != (int)filter) continue;
                     RESULT_APPENDF("%s{\"pane_id\":%u,\"workspace_id\":%u,\"workspace\":\"%s\","
                         "\"surface_id\":%u,\"agent\":\"%s\",\"state\":\"%s\",\"reason\":\"%s\","
-                        "\"session_id\":\"%s\",\"since_ms\":%ld,\"age_ms\":%ld}",
+                        "\"session_id\":\"%s\",\"since_ms\":%ld,\"age_ms\":%ld,\"source\":\"%s\"}",
                         n++ ? "," : "", p->id, ws->id, JESC(ws->title), sf->id,
                         JESC(p->agent_name), lmux_agent_state_name((lmux_agent_state)p->agent_state),
                         JESC(p->agent_reason), JESC(p->agent_session), p->agent_since_ms,
-                        now - p->agent_since_ms);
+                        now - p->agent_since_ms, agent_source_name(p->agent_source));
                 }
             }
         }
@@ -160,4 +168,147 @@ int cmd_agent_states(lmux_cmd_ctx *c) {
 done:
     CMD_SAVE;
     return CMD_DONE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Fallback for agents without hooks                                   */
+/*                                                                     */
+/* An agent whose hooks are not installed still shows up: when a known */
+/* agent is the pane's foreground process, its state is inferred from  */
+/* the pane: output that is not just the echo of typing means working, */
+/* an OSC 9/99/777 notification means it wants the user (blocked) until */
+/* the user types, and quiet means idle. A hook report on the pane      */
+/* turns this off for good: hooks know better.                          */
+/*                                                                     */
+/* The pty reader runs under the model's read lock (read-screen pumps  */
+/* output), so it only records times and the notification text here;   */
+/* pane_agent_tick(), under the write lock, acts on them.               */
+/* ------------------------------------------------------------------ */
+
+#define AGENT_PROBE_MS    500   /* how often to look at the foreground   */
+#define AGENT_ECHO_MS     400   /* output this soon after input is echo  */
+#define AGENT_QUIET_MS   2000   /* this long without output means idle   */
+
+static const char *const KNOWN_AGENTS[] = {
+    "claude", "codex", "gemini", "opencode", "pi", "aider", "goose", "amp",
+    "cursor-agent", "qwen", "crush", "copilot", NULL,
+};
+
+/* Script-host binaries whose first argument is the program that matters. */
+static const char *const HOSTS[] = {
+    "node", "bun", "deno", "python", "python3", "sh", "bash", "npx", NULL,
+};
+
+/* Install paths of npm-packaged agents (argv[1] of node or bun). */
+static const struct { const char *needle, *agent; } PACKAGES[] = {
+    {"claude-code", "claude"}, {"gemini-cli", "gemini"}, {"/codex", "codex"},
+    {"opencode", "opencode"}, {"pi-coding-agent", "pi"}, {"/qwen-code", "qwen"},
+    {NULL, NULL},
+};
+
+static bool in_list(const char *s, const char *const *list) {
+    for (int i = 0; list[i]; i++)
+        if (strcmp(s, list[i]) == 0) return true;
+    return false;
+}
+
+static const char *base_name(const char *path) {
+    const char *b = strrchr(path, '/');
+    return b ? b + 1 : path;
+}
+
+/* Name of the known agent in the pane's foreground process group, or NULL. */
+static const char *foreground_agent(lmux_pane *p) {
+    if (p->pty_fd < 0 || p->pty_eof) return NULL;
+    pid_t pg = tcgetpgrp(p->pty_fd);
+    if (pg <= 0) return NULL;
+    char path[64], buf[1024];
+    snprintf(path, sizeof path, "/proc/%d/cmdline", (int)pg);
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    if (n == 0) return NULL;
+    buf[n] = 0;
+    const char *argv0 = buf;
+    const char *argv1 = strlen(argv0) + 1 < n ? argv0 + strlen(argv0) + 1 : "";
+    const char *b0 = base_name(argv0);
+    for (int i = 0; KNOWN_AGENTS[i]; i++)
+        if (strcmp(b0, KNOWN_AGENTS[i]) == 0) return KNOWN_AGENTS[i];
+    if (!in_list(b0, HOSTS) || !argv1[0]) return NULL;
+    const char *b1 = base_name(argv1);
+    for (int i = 0; KNOWN_AGENTS[i]; i++)
+        if (strcmp(b1, KNOWN_AGENTS[i]) == 0) return KNOWN_AGENTS[i];
+    for (int i = 0; PACKAGES[i].needle; i++)
+        if (strstr(argv1, PACKAGES[i].needle)) return PACKAGES[i].agent;
+    return NULL;
+}
+
+void pane_agent_note_output(lmux_pane *p) {
+    if (!p) return;
+    long now = now_mono_ms();
+    /* Typing into a TUI makes it redraw; that is not the agent working. */
+    if (now - p->agent_in_ms > AGENT_ECHO_MS) p->agent_out_ms = now;
+}
+
+void pane_agent_note_input(lmux_pane *p) {
+    if (p) p->agent_in_ms = now_mono_ms();
+}
+
+void pane_agent_note_osc(lmux_pane *p, const char *text, bool waiting) {
+    if (!p || !text) return;
+    snprintf(p->osc_pending, sizeof p->osc_pending, "%s", text);
+    p->osc_pending_set = true;
+    p->osc_pending_waiting = waiting;
+}
+
+void pane_agent_tick(lmux_app *app, lmux_pane *p) {
+    if (!app || !p) return;
+    long now = now_mono_ms();
+    if (p->osc_pending_set) {
+        p->osc_pending_set = false;
+        p->agent_attn_ms = now;
+        lmux_pane_notify(app, p, NULL, p->osc_pending, p->osc_pending_waiting, "osc");
+    }
+    if (p->agent_source == LMUX_AGENT_SRC_HOOK) return;
+    if (p->pane_died || p->pty_eof) {
+        /* The process is gone: pane_agent_on_exit() has the last word. */
+        p->agent_fg[0] = 0;
+        return;
+    }
+
+    if (now - p->agent_probe_ms >= AGENT_PROBE_MS) {
+        p->agent_probe_ms = now;
+        const char *fg = foreground_agent(p);
+        if (!fg && p->agent_fg[0]) {
+            /* The agent left the foreground (back at the shell prompt). */
+            p->agent_fg[0] = 0;
+            if (p->agent_source == LMUX_AGENT_SRC_HEURISTIC &&
+                p->agent_state != LMUX_AGENT_DONE && p->agent_state != LMUX_AGENT_FAILED)
+                pane_set_agent_state(app, p, LMUX_AGENT_DONE, NULL, "agent exited", NULL);
+        } else if (fg && strcmp(fg, p->agent_fg) != 0) {
+            snprintf(p->agent_fg, sizeof p->agent_fg, "%s", fg);
+            p->agent_source = LMUX_AGENT_SRC_HEURISTIC;
+        }
+    }
+    if (!p->agent_fg[0] || p->agent_source != LMUX_AGENT_SRC_HEURISTIC) return;
+
+    lmux_agent_state s;
+    const char *reason = "";
+    if (p->agent_attn_ms > p->agent_in_ms) {
+        s = LMUX_AGENT_BLOCKED;   /* asked for attention, no reply yet */
+        reason = p->agent_state == LMUX_AGENT_BLOCKED ? p->agent_reason : p->osc_pending;
+    } else if ((p->agent_out_ms && now - p->agent_out_ms < AGENT_QUIET_MS) ||
+               (p->agent_state == LMUX_AGENT_BLOCKED) ||
+               (p->agent_state == LMUX_AGENT_WORKING && now - p->agent_in_ms < AGENT_QUIET_MS &&
+                p->agent_attn_ms && p->agent_in_ms > p->agent_attn_ms)) {
+        /* Output, or the user just answered a request: it goes back to work
+         * (its first redraw is hidden by the echo window). */
+        s = LMUX_AGENT_WORKING;
+    } else {
+        s = LMUX_AGENT_IDLE;
+    }
+    char why[sizeof p->agent_reason];
+    snprintf(why, sizeof why, "%s", reason);
+    pane_set_agent_state(app, p, s, p->agent_fg, why, NULL);
 }
