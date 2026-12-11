@@ -540,12 +540,13 @@ int cmd_clipboard_paste(lmux_cmd_ctx *c) {
             goto done;
         }
         int index = -1; /* -1 means most recent */
-        /* Extract index parameter */
-        const char *ip = strstr(args_json, "\"index\"");
-        if (ip) {
-            ip += 7;
-            while (*ip == ' ' || *ip == ':') ip++;
-            index = atoi(ip);
+        /* Extract index parameter (a number, or a numeric string). It used
+         * to be found with strstr, which also matched "index" inside a
+         * string value. */
+        char index_str[32] = {0};
+        if (!json_extract_int(args_json, "index", &index) &&
+            json_extract_string(args_json, "index", index_str, sizeof index_str)) {
+            index = atoi(index_str);
         }
         int actual;
         if (index < 0) {

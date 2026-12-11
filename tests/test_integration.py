@@ -5636,6 +5636,32 @@ class TestFeedsExtension(unittest.TestCase):
 # Phase 0 — long escaped values and the CLI's socket owner check
 # ====================================================================
 
+class TestArgsTopLevelOnly(unittest.TestCase):
+    """Request arguments are matched on their outermost keys only. Before,
+    a key nested inside another argument's value was found first."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+
+    def test_nested_title_is_not_taken_for_the_argument(self):
+        resp = self.c.send("workspace.create", {"meta": {"title": "decoy"}, "title": "real-top"})
+        self.assertTrue(resp.get("ok"), resp)
+        self.assertEqual(resp["result"]["title"], "real-top")
+
+    def test_nested_only_key_is_ignored(self):
+        resp = self.c.send("workspace.create", {"meta": {"title": "decoy-only"}})
+        self.assertTrue(resp.get("ok"), resp)
+        self.assertNotEqual(resp["result"]["title"], "decoy-only")
+
+    def test_clipboard_paste_index_must_be_top_level(self):
+        self.c.send("clipboard.copy", {"text": "first-entry"})
+        self.c.send("clipboard.copy", {"text": "latest-entry"})
+        resp = self.c.send("clipboard.paste", {"opts": {"index": 0}})
+        self.assertTrue(resp.get("ok"), resp)
+        self.assertIn("latest-entry", json.dumps(resp))
+
+
 class TestLongEscapedValues(unittest.TestCase):
     """lmux_json_esc used 4 KiB slots, so a value whose escaped form was
     longer came back cut short. Control characters escape to six bytes."""

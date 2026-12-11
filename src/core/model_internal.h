@@ -33,11 +33,13 @@
 #include "lmux_json.h"
 
 /* Historical names for the shared JSON helpers (src/core/json.c). */
-#define json_find_key          lmux_json_find_key
+/* Request arguments (and the other objects the core reads with these
+ * macros) are matched on their outermost keys only. */
+#define json_find_key(json, key) lmux_json_find_toplevel_key((json), (key), NULL)
 #define json_find_toplevel_key lmux_json_find_toplevel_key
-#define json_extract_string    lmux_json_extract_string
-#define json_extract_int       lmux_json_extract_int
-#define json_extract_bool      lmux_json_extract_bool
+#define json_extract_string    lmux_json_extract_top_string
+#define json_extract_int       lmux_json_extract_top_int
+#define json_extract_bool      lmux_json_extract_top_bool
 #define json_escape_str        lmux_json_escape
 #include <ctype.h>
 #include <stdlib.h>

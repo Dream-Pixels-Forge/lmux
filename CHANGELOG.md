@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- Request arguments are matched on their outermost keys only. A key nested
+  inside another argument's value (`{"meta":{"title":"x"},"title":"y"}`)
+  used to be found first, so it could replace the real argument.
+  `clipboard.paste` read `index` with a raw text search; it now reads the
+  `index` argument.
 - Long values are no longer cut short in replies and events. Escaped
   strings went through sixteen 4 KiB per-thread slots, so a value whose
   escaped form passed 4 KiB was truncated (a 2 KiB clipboard entry of

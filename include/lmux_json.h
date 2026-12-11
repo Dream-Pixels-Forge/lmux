@@ -47,6 +47,15 @@ bool lmux_json_extract_string(const char *json, const char *key,
 bool lmux_json_extract_int(const char *json, const char *key, int *out);
 bool lmux_json_extract_bool(const char *json, const char *key, bool *out);
 
+/* The same extractors, matching only keys of the outermost object. The
+ * daemon reads request arguments with these, so a key nested inside an
+ * argument value (e.g. {"meta":{"title":"x"},"title":"y"}) is never taken
+ * for the argument itself. */
+bool lmux_json_extract_top_string(const char *json, const char *key,
+                                  char *out, size_t cap);
+bool lmux_json_extract_top_int(const char *json, const char *key, int *out);
+bool lmux_json_extract_top_bool(const char *json, const char *key, bool *out);
+
 /* Escape `in` for use inside a JSON string literal (no surrounding quotes).
  * Truncates cleanly (never mid-escape) when `cap` is too small. */
 char *lmux_json_escape(char *out, size_t cap, const char *in);
