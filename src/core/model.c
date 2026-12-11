@@ -1,63 +1,130 @@
 /*
- * model.c - Workspace / surface / pane model + sidebar metadata.
+ * model.c: app lifecycle, workspaces, surfaces, windows and session groups.
  *
- * Pure C, no GLib, no GTK. Each lmux_app owns a vector of workspaces.
- * Each workspace owns a vector of surfaces. Each surface owns a
- * vector of panes. A pane is either "terminal" (with a pty-backed
- * command) or "browser" (with a URL). Split geometry is computed
- * from the parent/sibling links at render time by the host.
- *
- * Sidebar metadata (git branch, listening ports, latest notification,
- * PR label, unread/waiting flags) is refreshed on demand by
- * lmux_workspace_refresh. The refresh is intentionally simple: it
- * shells out to `git -C <cwd> rev-parse --abbrev-ref HEAD` and parses
- * /proc/net/tcp to detect listening ports for processes whose cwd
- * is a descendant of <cwd>. PR detection is by reading
- * .git/config for `gh-merge-base` and querying `gh pr view`.
+ * Shared types, macros and prototypes are in model_internal.h.
  */
-#define _GNU_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#include "model_internal.h"
 
-#include "lmux.h"
-#include "lmux_json.h"
+/* Functions local to this file. */
+static bool is_safe_path(const char *path, const char *base_dir);
+static void browser_screenshot_root(char *buf, size_t cap);
+static lmux_wait_point_ext *wait_point_new(const char *name);
+static void wait_point_free(lmux_wait_point_ext *wp);
+static bool wait_point_register_waiter(lmux_wait_point_ext *wp, int slot);
+static void wait_point_unregister_waiter(lmux_wait_point_ext *wp, int slot);
+static int wait_point_wake_all(lmux_wait_point_ext *wp);
+static int wait_point_wait(lmux_wait_point_ext *wp, int timeout_ms);
+static void lmux_clipboard_set(const char *text, size_t len);
+static size_t lmux_clipboard_get(char *out, size_t cap);
+static int file_explorer_scan_dir(lmux_file_explorer *fe, const char *path);
+static int file_compare_name(const void *a, const void *b);
+static int file_compare_size(const void *a, const void *b);
+static int file_compare_time(const void *a, const void *b);
+static void file_explorer_apply_sort(lmux_file_explorer *fe);
+static int file_explorer_entry_count(const lmux_file_explorer *fe);
+static int pane_spawn_pty(lmux_pane *p);
+static bool path_inside_root(const char *abs, const char *root);
+static void lmux_data_root(char *buf, size_t cap);
+static void lmux_data_path(char *buf, size_t cap, const char *file);
+static int buffer_find_index(lmux_app *app, const char *name);
+static lmux_buffer *buffer_find(lmux_app *app, const char *name);
+static void buffer_next_auto_name(lmux_app *app, char *out, size_t cap);
+static void buffer_evict_oldest(lmux_app *app);
+static void buffer_emit_created(lmux_app *app, const char *name);
+static void buffer_emit_changed(lmux_app *app, const char *name);
+static lmux_pane *pane_new(lmux_workspace *ws, lmux_surface *s,
+                           const char *kind);
+static void pane_scrollback_append(lmux_pane *p, const char *data, size_t n);
+static long now_mono_ms(void);
+static long now_wall_ms(void);
+static void pane_osc133_feed(lmux_pane *p, const char *data, size_t n);
+static char **pane_child_env(const lmux_pane *p);
+static void pane_child_env_free(char **envp);
+static void pane_view_close(lmux_pane *p);
+static void pane_view_flush(lmux_pane *p);
+static void pane_view_write(lmux_pane *p, const char *d, size_t n);
+static void pane_announce_exit(lmux_pane *p);
+static void pane_pump_output(lmux_pane *p, size_t max);
+static void pane_write_all(int fd, const char *d, size_t n);
+static void pane_view_pump_input(lmux_pane *p);
+static int pane_view_attach(lmux_pane *p);
+static int hook_event_from_name(const char *name);
+static lmux_hook_script *hook_add(lmux_app *app, int ev, const char *command);
+static bool hook_remove(lmux_app *app, int ev);
+static void hooks_free_all(lmux_app *app);
+static bool hook_name_valid(const char *name);
+static lmux_hook_scope hook_default_scope(const char *name);
+static void hook_fire(lmux_app *app, const char *name, lmux_hook_scope scope,
+                      lmux_id target_id, const char *command);
+static void hook_dispatch(lmux_app *app, const char *name,
+                          lmux_hook_scope scope, lmux_id target_id);
+static bool monitor_action_valid(const char *action);
+static void app_focus_changed(lmux_app *app, lmux_pane *p);
+static lmux_surface *surface_new(lmux_workspace *ws);
+static void app_apply_session_config(lmux_app *a);
+static void naming_stat_ts(const char *path, bool *present,
+                           struct timespec *ts);
+static bool naming_fingerprint_eq(const naming_fingerprint *a,
+                                  const naming_fingerprint *b);
+static void naming_cache_store(lmux_app *app, const char *cwd,
+                               const char *text, const naming_fingerprint *fp);
+static const char *naming_cache_get(lmux_app *app, const char *cwd,
+                                    const naming_fingerprint *fp);
+static void naming_cache_free_all(lmux_app *app);
+static int log_json_enabled(void);
+static size_t log_json_escape(const char *in, char *out, size_t cap);
+static int log_line_level(const char *line);
+static void lmux_log_rotate_if_needed(size_t incoming);
+static void lmux_log_to_file(const char *line);
+static void check_pane_child_exit(lmux_app *a, lmux_pane *p);
+static void reap_stray_children(lmux_app *a);
+static void check_pane_monitoring(lmux_app *a, lmux_pane *p);
+static void pane_drain_pty(lmux_pane *p);
+static lmux_workspace *workspace_create_ex(lmux_app *a, const char *title,
+                                            bool spawn_pty);
+static bool ws_owns_pane(const lmux_workspace *ws, const lmux_pane *p);
+static bool lmux_ssh_target_valid(const char *target);
+static lmux_surface *lmux_surface_create_ex(lmux_workspace *ws, const char *title,
+                                             bool spawn_pty);
+static bool pane_pty_set_size_one(lmux_pane *p, int cols, int rows);
+static void surface_recalc_pane_sizes(lmux_surface *s);
+static void pane_send_keys_one(lmux_pane *p, const char *keys);
+static void workspace_recompute_waiting(lmux_app *app, lmux_workspace *ws);
+static void workspace_mark_all_read(lmux_app *app, lmux_workspace *ws);
+static void stream_event(lmux_app *app, const char *name, const char *category,
+                         const char *body_fmt, ...);
+static void event_push_v(lmux_app *app, bool live, const char *name,
+                         const char *category, const char *body_fmt, va_list ap_in);
+static char *read_line(FILE *f, char *buf, size_t cap);
+static void naming_run(const char *cwd, const char *const argv[],
+                       char *out, size_t cap);
+static void naming_basename(const char *cwd, char *out, size_t cap);
+static void naming_add(char names[][256], size_t *n, const char *name);
+static void naming_package_json_name(const char *cwd, char *out, size_t cap);
+static const char *naming_project_type(const char *cwd);
+static bool naming_find_dotgit(const char *cwd, char *gitpath, size_t cap);
+static bool naming_in_git_repo(const char *cwd);
+static naming_fingerprint naming_fingerprint_of(const char *cwd);
+static lmux_session_group *session_group_find_by_id(lmux_app *app, lmux_id id);
+static lmux_session_group *session_group_find_by_name(lmux_app *app, const char *name);
+static bool session_group_remove_workspace(lmux_app *app, lmux_id group_id, lmux_id workspace_id);
+static void session_group_destroy_if_empty(lmux_app *app, lmux_id group_id);
+static void lmux_mkpath(const char *path);
+static void snap_ws(snap_rd *r);
+static bool snap_peek(snap_rd *r, char c);
+static bool snap_eat(snap_rd *r, char c);
+static long snap_hex4(const snap_rd *r, const char *at);
+static bool snap_read_string(snap_rd *r, char *out, size_t cap);
+static bool snap_read_uint(snap_rd *r, unsigned *out);
+static bool snap_skip_value(snap_rd *r);
+static void snap_drop_eager_panes(lmux_app *app, lmux_surface *sf);
+static bool snap_load_panes(lmux_app *app, lmux_workspace *ws,
+                            lmux_surface *sf, snap_rd *r);
+static bool snap_load_surfaces(lmux_app *app, lmux_workspace *ws, snap_rd *r);
+static void snap_drop_eager_surfaces(lmux_app *app, lmux_workspace *ws);
+static bool snap_load_workspaces(lmux_app *app, snap_rd *r);
+static int snapshot_open_nofollow(const char *path);
 
-/* Historical names for the shared JSON helpers (src/core/json.c). */
-#define json_find_key          lmux_json_find_key
-#define json_find_toplevel_key lmux_json_find_toplevel_key
-#define json_extract_string    lmux_json_extract_string
-#define json_extract_int       lmux_json_extract_int
-#define json_extract_bool      lmux_json_extract_bool
-#define json_escape_str        lmux_json_escape
-#include <ctype.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
-#include <time.h>
-
-#include <unistd.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <dirent.h>
-#include <stdlib.h>
-#include <signal.h>
-#include <pty.h>
-#include <utmp.h>
-#include <pthread.h>
-
-#include <fcntl.h>
-#include <errno.h>
-#include <limits.h>
-#include <sys/wait.h>
-#include <sys/ioctl.h>
-#include <poll.h>
-#include <termios.h>
-#include <time.h>
-
-/* Suppress format-truncation and stringop-truncation warnings.
- * Buffer sizes are appropriate; GCC can't prove it at compile time. */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-truncation"
-#pragma GCC diagnostic ignored "-Wstringop-truncation"
 
 /* ----- Path safety validation ----- */
 
@@ -133,16 +200,7 @@ static void browser_screenshot_root(char *buf, size_t cap) {
     snprintf(buf, cap, "/tmp/lmux-screenshots-%ld", (long)getuid());
 }
 
-/* ----- Vector helper ----- */
-
-#define VEC_GROW 8
-typedef struct {
-    void **items;
-    size_t len;
-    size_t cap;
-} vec_t;
-
-static bool vec_push(vec_t *v, void *item) {
+bool vec_push(vec_t *v, void *item) {
     if (v->len == v->cap) {
         v->cap = v->cap ? v->cap * 2 : VEC_GROW;
         void *new_items = realloc(v->items, v->cap * sizeof(void *));
@@ -153,27 +211,12 @@ static bool vec_push(vec_t *v, void *item) {
     return true;
 }
 
-static void vec_remove(vec_t *v, size_t idx) {
+void vec_remove(vec_t *v, size_t idx) {
     if (idx >= v->len) return;
     memmove(&v->items[idx], &v->items[idx + 1],
             (v->len - idx - 1) * sizeof(void *));
     v->len--;
 }
-
-/* ----- Wait points (synchronization primitive) ----- */
-
-#define LMUX_WAIT_MAX_WAITERS 32
-
-typedef struct {
-    char name[256];
-    bool signaled;
-    unsigned wake_count;
-    /* Waiting control client slots */
-    int waiters[LMUX_WAIT_MAX_WAITERS];
-    int nwaiters;
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
-} lmux_wait_point_ext;
 
 /* Initialize a wait point */
 static lmux_wait_point_ext *wait_point_new(const char *name) {
@@ -285,33 +328,6 @@ static size_t lmux_clipboard_get(char *out, size_t cap) {
     return n;
 }
 
-/* ----- File Explorer (static, internal to model.c) ----- */
-
-typedef struct {
-    char    name[256];          /* file/dir base name */
-    char    path[1024];         /* full path */
-    bool    is_dir;             /* true if directory */
-    int64_t size;               /* file size in bytes */
-    time_t  mtime;              /* modification time */
-} lmux_file_entry;
-
-typedef struct {
-    bool     active;            /* true if explorer is open */
-    char     current_path[1024];/* current directory path */
-    lmux_file_entry entries[1024];
-    int      entry_count;
-    int      selected_index;
-    char     filter[256];       /* case-insensitive substring filter */
-    int      sort_mode;         /* 0=name, 1=size, 2=time */
-} lmux_file_explorer;
-
-/* File explorer sort modes */
-#define FILE_SORT_NAME  0
-#define FILE_SORT_SIZE  1
-#define FILE_SORT_TIME  2
-
-#define MAX_FILE_ENTRIES 1024
-
 /* Scan a directory and populate the file explorer entries.
  * Returns the number of entries found. */
 static int file_explorer_scan_dir(lmux_file_explorer *fe, const char *path) {
@@ -405,93 +421,6 @@ static int file_explorer_entry_count(const lmux_file_explorer *fe) {
     }
     return count;
 }
-
-/* ----- Pane ----- */
-
-struct lmux_pane {
-    lmux_id       id;
-    lmux_workspace *owner;
-    lmux_surface  *surface;
-    char          kind[16];
-    char          command[512];
-    char          url[1024];
-    bool          focused;
-    int           pty_fd;       /* pty master fd, -1 if not spawned */
-    pid_t         child_pid;    /* child process pid, 0 if not spawned */
-    /* PTY size (set by lmux_pane_pty_set_size, for format expander) */
-    int           pty_cols;
-    int           pty_rows;
-    /* Copy mode (Vi-style text selection) */
-    bool          copy_mode_active;
-    int           copy_cursor_row;
-    int           copy_cursor_col;
-    int           copy_sel_start_row;
-    int           copy_sel_start_col;
-    bool          copy_selecting;
-    char         *copy_search_pattern;   /* active search pattern */
-    bool          copy_search_backward;  /* search direction */
-    bool          copy_rectangle;        /* rectangle selection mode */
-    /* Bounded scrollback of raw pty output. read-screen renders the tail of
-     * this instead of draining the pty, so repeated captures are repeatable
-     * and bytes after a NUL are not lost. */
-    char         *sb;
-    size_t        sb_len;
-    size_t        sb_cap;
-    /* OSC 133 shell-integration command telemetry (ISS-0037). Markers
-     * are parsed from the pty stream (read-screen drain); A = prompt
-     * start, B = prompt end / command start, C = command end, D<code>
-     * = exit code. Duration/duration_ms use the monotonic clock;
-     * last_command_started is epoch ms (wall clock). */
-    bool          cmd_running;
-    int           last_cmd_exit;
-    int           pending_cmd_exit;   /* exit the next C finalizes with; D bakes it into last_cmd_exit */
-    long          last_cmd_duration_ms;
-    long          last_cmd_started_ms;
-    long          cmd_started_mono_ms;
-    lmux_osc_parser *osc;
-    /* Monitor hooks (activity/bell/silence) */
-    int           monitor_activity_interval;   /* ms, 0 = disabled */
-    int           monitor_silence_interval;    /* ms, 0 = disabled */
-    char          monitor_activity_action[16]; /* "any", "current", "other", "none" */
-    char          monitor_bell_action[16];     /* "any", "current", "other", "none" */
-    char          monitor_silence_action[16];  /* "any", "current", "other", "none" */
-    long          last_activity_ms;            /* for activity monitoring */
-    long          last_silence_ms;             /* for silence monitoring */
-    long          last_activity_notify_ms;     /* when we last fired activity hook */
-    long          last_silence_notify_ms;      /* when we last fired silence hook */
-    /* Remain-on-exit: keep scrollback and allow respawn after child exits */
-    bool          remain_on_exit;
-    bool          pane_died;                   /* true when child has exited but pane kept */
-    int           last_exit_code;              /* exit code of last child process */
-    /* Split direction that created this pane. Must stay AFTER every field
-     * mirrored in format.c's private struct lmux_pane copy, or format
-     * expansion reads the wrong offsets. */
-    lmux_split_dir split_dir;
-    /* ---- Fields below are NOT mirrored in format.c; keep them last. ---- */
-    /* Pane this one was split from (0 for a surface's first pane). Lets a
-     * client rebuild the split tree from pane.list. */
-    lmux_id       split_from;
-    /* Attached view (GUI). The daemon owns the real pty (pty_fd) and relays
-     * it through a second, raw-mode "view" pty: the GUI holds the view's
-     * master (passed over the socket with SCM_RIGHTS by pane.attach), the
-     * daemon holds its slave here. Output read from pty_fd goes to the
-     * scrollback AND to view_fd; bytes the GUI types arrive on view_fd and
-     * are written to pty_fd; a window size the GUI sets on its master is
-     * read back from view_fd and applied to pty_fd. One reader of pty_fd
-     * (the daemon) means read-screen and the GUI always see the same
-     * stream. -1 when no view is attached. */
-    int           view_fd;
-    char         *vpend;          /* output not yet accepted by the view */
-    size_t        vpend_len;
-    unsigned short view_cols, view_rows;
-    bool          pty_eof;        /* pty_fd hung up (child gone) */
-    bool          exit_announced; /* pane.exited event already pushed */
-};
-/* pane_new defined after lmux_workspace struct — needs ws->app dereference */
-static char **pane_child_env(const lmux_pane *p);
-static void pane_child_env_free(char **envp);
-static void stream_event(lmux_app *app, const char *name, const char *category,
-                         const char *body_fmt, ...);
 /* Spawn a child process with a pty for this pane.
  * Returns 0 on success, -1 on failure. */
 static int pane_spawn_pty(lmux_pane *p) {
@@ -550,7 +479,7 @@ static int pane_spawn_pty(lmux_pane *p) {
 }
 
 /* Kill the child process and close pty for a pane. */
-static void pane_kill_pty(lmux_pane *p) {
+void pane_kill_pty(lmux_pane *p) {
     if (!p) return;
     if (p->child_pid > 0) {
         /* The daemon installs a SIGCHLD handler that reaps *any* child with
@@ -583,62 +512,6 @@ static void pane_kill_pty(lmux_pane *p) {
         p->pty_fd = -1;
     }
 }
-
-/* Window size policy enum (matches tmux aggressive-resize / window-size) */
-typedef enum {
-    LMUX_WINDOW_SIZE_MANUAL   = 0, /* no auto-resize (default) */
-    LMUX_WINDOW_SIZE_LARGEST  = 1, /* resize to largest pane */
-    LMUX_WINDOW_SIZE_SMALLEST = 2, /* resize to smallest pane */
-    LMUX_WINDOW_SIZE_LATEST   = 3, /* resize to most recently active pane */
-} lmux_window_size_policy;
-
-/* ----- Surface (horizontal tab) ----- */
-
-struct lmux_surface {
-    lmux_id        id;
-    lmux_workspace *owner;
-    char           title[128];
-    bool           focused;
-    vec_t          panes;
-    int            ref_count;  /* reference count for linked surfaces */
-    /* Synchronize panes: when true, send-keys fans input to ALL panes */
-    bool           synchronize_panes;
-    /* Window size policy: how panes should be resized on split/close/resize */
-    lmux_window_size_policy window_size_policy;
-    /* Canvas layout state */
-    bool           canvas_mode;
-    int            canvas_pane_x[64];
-    int            canvas_pane_y[64];
-    int            canvas_pane_w[64];
-    int            canvas_pane_h[64];
-    int            canvas_pane_z[64];
-    int            canvas_pane_count;
-};
-
-
-/* ----- Workspace ----- */
-
-struct lmux_workspace {
-    lmux_app      *app;
-    lmux_id        id;
-    char           title[256];
-    char           cwd[1024];
-    char           git_branch[128];
-    char           pr_label[64];
-    char           ports[256];
-    char           last_notify[512];
-    bool           unread;
-    bool           waiting;
-    bool           focused;
-    char           ssh_host[256];     /* SSH target: user@host[:port] or just host */
-    int            ssh_port;          /* SSH port, 0 = default 22 */
-    bool           ssh_forward_agent; /* -A flag */
-    vec_t          surfaces;
-    vec_t          env_vars;      /* array of char* in "KEY=VALUE" format */
-    vec_t          auth_tokens;   /* future use */
-    lmux_id        group_id;      /* session group ID, 0 = ungrouped */
-};
-
 
 
 /* True when absolute path `abs` resolves inside directory `root`
@@ -718,15 +591,6 @@ static void lmux_data_root(char *buf, size_t cap) {
     snprintf(buf, cap, "/tmp/lmux");
 }
 
-/* Session group structure */
-typedef struct {
-    lmux_id id;
-    char    name[256];
-    lmux_id synchronize_from;  /* workspace ID that is the sync source */
-    vec_t   workspace_ids;     /* vector of lmux_id */
-    int     ref_count;         /* reference count for linked surfaces */
-} lmux_session_group;
-
 /* ----- Data paths ----- */
 static void lmux_data_path(char *buf, size_t cap, const char *file) {
     const char *xdg = getenv("XDG_DATA_HOME");
@@ -737,100 +601,6 @@ static void lmux_data_path(char *buf, size_t cap, const char *file) {
         else snprintf(buf, cap, "/tmp/lmux/%s", file);
     }
 }
-
-struct lmux_app {
-    char        socket_path[256];
-    int         listen_fd;        /* unix socket */
-    int         exit_code;
-    volatile sig_atomic_t running; /* signal-safe shutdown flag */
-    lmux_log_level log_level;
-    char        config_path[512];  /* path to loaded config */
-    char        auto_save_path[512];
-    int         auto_save_interval;  /* seconds, 0=disabled */
-    time_t      auto_save_last;     /* timestamp of last auto-save */
-    time_t      start_time;         /* when the app was created */
-    bool        restore_on_start;
-    vec_t       workspaces;
-    vec_t       notifications;     /* of lmux_notification* */
-    uint64_t    notify_seq;
-    vec_t       event_queue;      /* of char* (JSON event strings) */
-    pthread_rwlock_t rw_lock;     /* read-write lock: reads don't block reads */
-    pthread_mutex_t event_lock;
-    uint64_t    event_seq;            /* auto-incrementing */
-    char        boot_id[64];          /* generated once per boot */
-    vec_t       event_replay;         /* of char* (last 1024 events) */
-    FILE       *event_log_fp;         /* ~/.local/share/lmux/events.jsonl */
-    long        event_log_bytes;      /* current size of event log (avoids ftell) */
-    char        event_log_path[512];
-    lmux_pane     *last_focused;          /* for last-pane */
-    lmux_workspace *ws_current;           /* currently focused workspace */
-    lmux_workspace *ws_last;              /* previously focused workspace for last-window */
-    vec_t       agents;               /* of lmux_agent* */
-    vec_t       wait_points;          /* of lmux_wait_point* */
-    lmux_id     next_agent_id;        /* auto-increment agent id */
-    lmux_id     next_surface_id;      /* auto-increment surface id */
-    lmux_id     next_pane_id;         /* auto-increment pane id */
-    lmux_id     next_workspace_id;    /* auto-increment workspace id */
-    lmux_config *config;              /* configuration object */
-    /* Metrics */
-    uint64_t    metrics_requests;     /* total requests served */
-    uint64_t    metrics_errors;       /* total error responses */
-    uint64_t    metrics_connections;  /* total connections accepted */
-    /* Notification rings */
-    vec_t       notification_rings;   /* of lmux_notification_ring* */
-    /* Notification hooks */
-    vec_t       notification_hooks;   /* of lmux_notification_hook* */
-    /* Window management */
-    vec_t       windows;              /* of lmux_window* */
-    lmux_id     next_window_id;       /* auto-increment window id */
-    /* SSH sessions */
-    vec_t       ssh_sessions;         /* of lmux_ssh_session* */
-    lmux_id     next_ssh_session_id;  /* auto-increment session id */
-    /* Focus history, fed on every focus change; backs `focus.history` */
-    lmux_focus_history focus_history;
-    lmux_id            last_focus_recorded; /* dedupe consecutive same-pane focus */
-    /* Agent lifecycle hook scripts: hooks.add/list/remove */
-    vec_t       hooks;                /* of lmux_hook_script* */
-    lmux_id     next_hook_id;
-    /* Memoised naming.suggest results, keyed by directory */
-    vec_t       naming_cache;         /* of naming_cache_entry* */
-    /* Feed panels */
-    vec_t       feed_panels;          /* of lmux_feed_panel* */
-    vec_t       feed_entries;         /* of lmux_feed_entry* */
-    lmux_id     next_feed_panel_id;   /* auto-increment panel id */
-    /* File explorer (static, internal) */
-    lmux_file_explorer file_explorer;
-    /* Search state */
-    bool        search_active;        /* true if search mode is active */
-    char        search_query[256];    /* current search query */
-    int         search_match_count;   /* total matches found */
-    int         search_current_match; /* current match index (0-based) */
-    bool        search_case_sensitive; /* case sensitive search */
-    bool        search_whole_words;   /* whole words only */
-    bool        search_regex;         /* use regex */
-    char        search_scope[16];     /* "current" or "all" */
-    lmux_pane  *search_pane;          /* pane being searched (for current scope) */
-    /* Clipboard history */
-    char        clipboard[100][2048]; /* clipboard text entries */
-    int         clipboard_count;      /* number of entries */
-    int         clipboard_head;       /* circular buffer head */
-    /* Paste buffers (named buffers with persistence) */
-    vec_t       buffers;              /* of lmux_buffer* */
-    size_t      buffer_limit;         /* max buffers, 0 = unlimited */
-    uint32_t    next_buffer_num;      /* for auto-naming bufferNNNN */
-    /* Workspace templates */
-    char        templates[32][64];    /* template names */
-    int         template_count;       /* number of templates */
-    /* Performance profiling */
-    bool        profile_active;       /* true if profiling is active */
-    char        profile_label[128];   /* current profiling label */
-    struct timespec profile_start;    /* profiling start time */
-    struct { char label[128]; long elapsed_ms; } profile_results[32]; /* last 32 results */
-    int         profile_result_count; /* number of stored results */
-    /* Session groups */
-    vec_t       session_groups;         /* of lmux_session_group* */
-    lmux_id     next_session_group_id;  /* auto-increment session group id */
-};
 /* Unregister a control client slot from all wait points in the app.
  * Called when a control client disconnects. */
 void lmux_wait_points_unregister_slot(lmux_app *app, int slot) {
@@ -840,17 +610,6 @@ void lmux_wait_points_unregister_slot(lmux_app *app, int slot) {
         wait_point_unregister_waiter(wp, slot);
     }
 }
- 
-
-/* Forward declarations for functions used by buffer code */
-static void pane_scrollback_append(lmux_pane *p, const char *data, size_t n);
-static void pane_osc133_feed(lmux_pane *p, const char *data, size_t n);
-static void control_emit(const char *cls, const char *line);
-
-/* Scrollback limits (moved here for buffer code) */
-#define LMUX_SCROLLBACK_MAX ((size_t)64 * 1024)
-#define LMUX_CAPTURE_MAX    ((size_t)8 * 1024)
-#define LMUX_PTY_DRAIN_MAX  ((size_t)256 * 1024)
 /* ----- Paste Buffers (named buffers per-app) ----- */
  
 /* Find buffer by name, returns index or -1 */
@@ -1243,16 +1002,6 @@ static lmux_pane *pane_new(lmux_workspace *ws, lmux_surface *s,
     return p;
 }
 
-/* Forward declarations */
-static long now_mono_ms(void);
-static void hook_dispatch_simple(lmux_app *app, const char *name, lmux_id target_id);
-
-/* Scrollback limits. The buffer is bounded so a long-running pane cannot grow
- * without limit; read-screen returns at most LMUX_CAPTURE_MAX of its tail. */
-#define LMUX_SCROLLBACK_MAX ((size_t)64 * 1024)
-#define LMUX_CAPTURE_MAX    ((size_t)8 * 1024)
-#define LMUX_PTY_DRAIN_MAX  ((size_t)256 * 1024)
-
 /* Append raw pty output to a pane's scrollback, discarding the oldest bytes
  * once the cap is reached. Allocation is lazy so panes that are never read
  * cost nothing. */
@@ -1310,24 +1059,7 @@ static long now_wall_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
-}
-
-/* Feed pty bytes to this pane's OSC parser and apply any OSC 133
- * shell-integration marker to the pane's command telemetry.
- *
- * Marker semantics (tmux oracle, input.c:3063+):
- *   A        prompt start - no consumer today (documented, no fan-out)
- *   B        prompt end / command start -> command_running = true,
- *           last_command_started = now, %pane-command-started <id>
- *   C        command end -> command_running = false,
- *           duration = now - start, %pane-command-finished <id> <exit> <dur>
- *   D<code>  exit code -> last_cmd_exit = code (independent of C, per
- *           tmux: D may arrive without a preceding C). When a command
- *           was running, this also finalizes it: command_running =
- *           false, duration filled, %pane-command-finished fan-out.
- */
-static void pane_osc133_feed(lmux_pane *p, const char *data, size_t n);
-static void control_emit(const char *cls, const char *line);  /* fwd; defn ~line 2840 */
+}  /* fwd; defn ~line 2840 */
 
 static void pane_osc133_feed(lmux_pane *p, const char *data, size_t n) {
     if (!p || !data || n == 0) return;
@@ -1421,9 +1153,7 @@ static void pane_osc133_feed(lmux_pane *p, const char *data, size_t n) {
          * every prompt render, which is noise without a consumer. */
     }  /* while */
 }
-
-static void pane_view_close(lmux_pane *p);
-static void pane_scrollback_free(lmux_pane *p) {
+void pane_scrollback_free(lmux_pane *p) {
     if (!p) return;
     pane_view_close(p);   /* every caller frees the pane next */
     free(p->sb);
@@ -1482,10 +1212,6 @@ static void pane_child_env_free(char **envp) {
     for (char **e = envp; *e; e++) free(*e);
     free(envp);
 }
-
-/* ---- Attached view (GUI) relay --------------------------------------- */
-
-#define LMUX_VIEW_PEND_MAX ((size_t)1024 * 1024)
 
 static void pane_view_close(lmux_pane *p) {
     if (!p) return;
@@ -1650,23 +1376,6 @@ static int pane_view_attach(lmux_pane *p) {
     return m;
 }
 
-/* Agent lifecycle events a hook script can bind to (ARCHITECTURE.md). */
-typedef enum {
-    LMUX_HOOK_SESSION_START = 0,
-    LMUX_HOOK_PROMPT_SUBMIT,
-    LMUX_HOOK_STOP,
-    LMUX_HOOK_ERROR,
-    LMUX_HOOK__COUNT
-} lmux_hook_event;
-
-#define LMUX_HOOKS_MAX 256
-
-typedef struct {
-    lmux_id        id;
-    lmux_hook_event event;
-    char           command[512];   /* shell command to run on the event */
-} lmux_hook_script;
-
 static const char *const HOOK_EVENT_NAMES[LMUX_HOOK__COUNT] = {
     "session-start", "prompt-submit", "stop", "error"
 };
@@ -1754,18 +1463,6 @@ static const char *const HOOK_NAMES[] = {
     NULL
 };
 
-#define LMUX_HOOK_EXT_MAX 256
-
-/* Extended hook entry - internal, matches public lmux_hook layout */
-typedef struct {
-    lmux_id           id;
-    char              name[64];
-    lmux_hook_scope   scope;
-    lmux_id           target_id;  /* workspace/surface/pane id, 0 = global */
-    char              command[512];
-    bool              enabled;
-} lmux_hook_ext;
-
 /* Check if a hook name is valid */
 static bool hook_name_valid(const char *name) {
     if (!name) return false;
@@ -1840,7 +1537,7 @@ static void hook_dispatch(lmux_app *app, const char *name,
 }
 
 /* Dispatch hook with default scope based on name */
-static void hook_dispatch_simple(lmux_app *app, const char *name, lmux_id target_id) {
+void hook_dispatch_simple(lmux_app *app, const char *name, lmux_id target_id) {
     if (!app || !name) return;
     lmux_hook_scope scope = hook_default_scope(name);
     hook_dispatch(app, name, scope, target_id);
@@ -2089,9 +1786,6 @@ char *lmux_pane_capture(lmux_pane *pane, long start_line, long end_line) {
     return result;
 }
 
-/* Forward declaration for surface_recalc_pane_sizes (used in lmux_pane_split/close) */
-static void surface_recalc_pane_sizes(lmux_surface *s);
-
 /* Record a focus change. ids may be NULL when the target has no id yet. */
 static void app_focus_changed(lmux_app *app, lmux_pane *p) {
     if (!app) return;
@@ -2256,28 +1950,6 @@ lmux_app *lmux_app_new(const char *socket_path) {
     return a;
 }
 
-/* --- naming suggestion cache ------------------------------------------
- * naming.suggest shells out to `git` for repositories. A UI that re-suggests
- * on every keystroke would fork repeatedly for an unchanged directory, so
- * results are memoised per path. Bounded, and freed on shutdown.
- *
- * This is a pure optimisation: a miss recomputes, and an evicted entry is
- * simply recomputed later. It must never change the result. */
-
-#define LMUX_NAMING_CACHE_MAX 16
-
-/* A stat-based fingerprint of the inputs naming.suggest depends on: the
- * presence/mtime of package.json and, inside a work tree, of `.git/HEAD`
- * (which changes on branch switch). Recomputed on every lookup; a mismatch is
- * treated as a miss, so the cache can never serve a stale result. */
-typedef struct {
-    bool in_repo;
-    bool head_known;
-    bool pkg_present;
-    struct timespec head_mtime;
-    struct timespec pkg_mtime;
-} naming_fingerprint;
-
 static void naming_stat_ts(const char *path, bool *present,
                            struct timespec *ts) {
     struct stat st;
@@ -2295,13 +1967,6 @@ static bool naming_fingerprint_eq(const naming_fingerprint *a,
            a->pkg_mtime.tv_sec == b->pkg_mtime.tv_sec &&
            a->pkg_mtime.tv_nsec == b->pkg_mtime.tv_nsec;
 }
-
-typedef struct {
-    char cwd[512];
-    time_t when;
-    char text[1024];      /* comma-joined suggestion list */
-    naming_fingerprint fp;/* state observed when `text` was computed */
-} naming_cache_entry;
 
 /* Replace the matching entry, or append/evict-oldest when full. */
 static void naming_cache_store(lmux_app *app, const char *cwd,
@@ -2698,9 +2363,6 @@ void lmux_app_quit(lmux_app *a, int code) {
     a->exit_code  = code;
 }
 
-/* Check if a pane's child process has exited */
-static void pane_drain_pty(lmux_pane *p);
-
 static void check_pane_child_exit(lmux_app *a, lmux_pane *p) {
     if (!p || p->child_pid <= 0) return;
     
@@ -2848,11 +2510,6 @@ int lmux_app_run(lmux_app *a) {
     }
     return a->exit_code;
 }
-
-/* Sleep until a pane pty or attached view has data, or timeout_ms passes.
- * Replaces a fixed 16ms sleep so relayed keystrokes and output are not
- * delayed by a whole tick. */
-#define LMUX_WAIT_MAX_FDS 1024
 void lmux_app_wait(lmux_app *a, int timeout_ms) {
     if (!a) return;
     struct pollfd *pfds = calloc(LMUX_WAIT_MAX_FDS, sizeof *pfds);
@@ -2970,11 +2627,6 @@ static bool ws_owns_pane(const lmux_workspace *ws, const lmux_pane *p) {
     }
     return false;
 }
-
-/* Forward declarations for session group helpers (used in workspace_close) */
-static bool session_group_remove_workspace(lmux_app *app, lmux_id group_id, lmux_id workspace_id);
-static void session_group_destroy_if_empty(lmux_app *app, lmux_id group_id);
-static void session_group_emit_control(lmux_app *app, lmux_id group_id, const char *action);
 
 void lmux_workspace_close(lmux_app *a, lmux_workspace *ws) {
     for (size_t i = 0; i < a->workspaces.len; i++) {
@@ -3277,7 +2929,7 @@ void lmux_surface_set_title(lmux_surface *s, const char *title) {
 
 /* Split `target` (a pane of s; NULL = s's focused pane) and announce the new
  * pane so attached clients can mirror the split. */
-static lmux_pane *pane_split_ex(lmux_workspace *ws, lmux_surface *s,
+lmux_pane *pane_split_ex(lmux_workspace *ws, lmux_surface *s,
                                 lmux_pane *target, lmux_split_dir dir,
                                 const char *command, bool spawn_pty) {
     if (!s) return NULL;  /* can't split without a surface */
@@ -4229,18 +3881,6 @@ bool lmux_feed_panel_clear(lmux_app *app, lmux_id panel_id) {
     return true;
 }
 
-/* ------------------------------------------------------------------ */
-/* Event queue                                                         */
-#define LMUX_EVENT_REPLAY_MAX 1024
-/* ------------------------------------------------------------------ */
-
-/* live=false: publish to socket subscribers (replay ring) only, not to the
- * legacy single-consumer queue that lmux_event_pop() drains. Used for the
- * layout events the GUI mirrors, so they do not interleave with the hook
- * events embedders and unit tests pop in order. */
-static void event_push_v(lmux_app *app, bool live, const char *name,
-                         const char *category, const char *body_fmt, va_list ap);
-
 void lmux_event_push(lmux_app *app, const char *name, const char *category, const char *body_fmt, ...) {
     va_list ap;
     va_start(ap, body_fmt);
@@ -4492,7 +4132,7 @@ const char *lmux_socket_path(const lmux_app *app) {
  * become spaces, other C0 controls are dropped, output is truncated.
  * Control notifications are line-delimited, so a raw newline in a title
  * or pane echo would split/smuggle frames (same class as ISS-0025). */
-static void control_sanitize(char *out, size_t cap, const char *in) {
+void control_sanitize(char *out, size_t cap, const char *in) {
     if (!out || cap == 0) return;
     if (!in) { out[0] = 0; return; }
     size_t j = 0;
@@ -4511,29 +4151,19 @@ static void control_sanitize(char *out, size_t cap, const char *in) {
 
 /* Emit one pre-formatted control notification (ISS-0029). No-op when no
  * control client is attached; never blocks; safe under the dispatch lock. */
-static void control_emit(const char *cls, const char *line) {
+void control_emit(const char *cls, const char *line) {
     lmux_control_notify(cls, line);
 }
 
 /* Persist config to disk after a mutation. Workspace-group commands used to
  * mutate cfg->workspace_groups in memory only and never called
  * lmux_config_save, so every group was silently lost on daemon exit. */
-static void model_save_config(lmux_app *app) {
+void model_save_config(lmux_app *app) {
     if (!app || !app->config) return;
     char cpath[512];
     lmux_config_path(cpath, sizeof cpath);
     lmux_config_save(app->config, cpath);
 }
-
-/* Dispatch a JSON command string and return a JSON response string (caller must free). */
-/* --- naming suggestions -----------------------------------------------
- * Mirrors gui/auto_naming.py::suggest_names(), which is the reference
- * implementation. The order below is deliberate and matches it exactly:
- * git repo name, repo:branch, package.json name, directory basename,
- * basename (project type). A parity test runs both over shared fixtures so
- * the two cannot drift apart silently. */
-
-#define LMUX_NAMING_MAX_SUGGESTIONS 8
 
 /* Project-type markers, mirroring _PROJECT_MARKERS in gui/auto_naming.py. */
 static const char *const NAMING_MARKERS[][2] = {
@@ -4704,45 +4334,6 @@ static naming_fingerprint naming_fingerprint_of(const char *cwd) {
     return fp;
 }
 
-/* Fire the command-error hook and emit control notification.
- * Called when a command dispatch results in an error. */
-static void dispatch_fire_command_error(lmux_app *app, const char *cmd,
-                                        const char *error_code,
-                                        const char *error_message) {
-    if (!app || !cmd || !error_code || !error_message) return;
-    
-    int slot = lmux_control_current_slot();
-    int pane_id = slot >= 0 ? slot : 0;  // Use control slot as pane_id proxy
-    
-    /* Fire the hook: hook_dispatch_simple will find matching hooks and execute them */
-    hook_dispatch_simple(app, "command-error", (lmux_id)pane_id);
-    
-    /* Emit control notification: %command-error <pane-id> <code> <message> */
-    char line[512];
-    snprintf(line, sizeof line, "%%command-error %d %s %s",
-             pane_id, error_code, error_message);
-    lmux_control_notify("hook", line);
-}
-
-/* Extract error code and message from a JSON error response.
- * Returns true if successful, false otherwise. */
-static bool extract_error_details(const char *result, char *code_out, size_t code_cap,
-                                  char *msg_out, size_t msg_cap) {
-    if (!result || !code_out || !msg_out) return false;
-    const char *code_start = strstr(result, "\"code\":\"");
-    const char *msg_start = strstr(result, "\"message\":\"");
-    if (!code_start || !msg_start) return false;
-    code_start += 8;  /* skip "code":" */
-    msg_start += 11;  /* skip "message":" */
-    size_t i = 0;
-    while (*code_start && *code_start != '"' && i + 1 < code_cap) code_out[i++] = *code_start++;
-    code_out[i] = 0;
-    i = 0;
-    while (*msg_start && *msg_start != '"' && i + 1 < msg_cap) msg_out[i++] = *msg_start++;
-    msg_out[i] = 0;
-    return true;
-}
-
 /* ========================================================================= */
 /* Session Group Helpers                                                     */
 /* ========================================================================= */
@@ -4765,7 +4356,7 @@ static lmux_session_group *session_group_find_by_name(lmux_app *app, const char 
     return NULL;
 }
 
-static lmux_session_group *session_group_create(lmux_app *app, const char *name) {
+lmux_session_group *session_group_create(lmux_app *app, const char *name) {
     if (!app || !name || !name[0]) return NULL;
     
     /* Check if group already exists */
@@ -4785,7 +4376,7 @@ static lmux_session_group *session_group_create(lmux_app *app, const char *name)
     return g;
 }
 
-static bool session_group_add_workspace(lmux_app *app, lmux_id group_id, lmux_id workspace_id) {
+bool session_group_add_workspace(lmux_app *app, lmux_id group_id, lmux_id workspace_id) {
     lmux_session_group *g = session_group_find_by_id(app, group_id);
     if (!g) return false;
     
@@ -4835,7 +4426,7 @@ static void session_group_destroy_if_empty(lmux_app *app, lmux_id group_id) {
 }
 
 /* Emit session group control notification */
-static void session_group_emit_control(lmux_app *app, lmux_id group_id, const char *action) {
+void session_group_emit_control(lmux_app *app, lmux_id group_id, const char *action) {
     (void)app;
     char line[256];
     snprintf(line, sizeof line, "%%session-group-changed %u %s", group_id, action);
@@ -4843,202 +4434,15 @@ static void session_group_emit_control(lmux_app *app, lmux_id group_id, const ch
 }
 
 /* Emit window link/unlink control notification */
-static void window_link_emit_control(lmux_app *app, lmux_id surface_id, lmux_id target_ws_id, bool is_link) {
+void window_link_emit_control(lmux_app *app, lmux_id surface_id, lmux_id target_ws_id, bool is_link) {
     (void)app;
     char line[256];
     snprintf(line, sizeof line, "%%window-%s %u %u", is_link ? "linked" : "unlinked", surface_id, target_ws_id);
     control_emit("window", line);
 }
-/* Find a pane by id anywhere in the model. */
-static lmux_pane *app_find_pane(lmux_app *app, lmux_id id) {
-    if (!app || !id) return NULL;
-    for (size_t w = 0; w < app->workspaces.len; w++) {
-        lmux_workspace *ws = app->workspaces.items[w];
-        for (size_t i = 0; i < ws->surfaces.len; i++) {
-            lmux_surface *s = ws->surfaces.items[i];
-            for (size_t j = 0; j < s->panes.len; j++) {
-                lmux_pane *p = s->panes.items[j];
-                if (p->id == id) return p;
-            }
-        }
-    }
-    return NULL;
-}
-
-/* "pane_id" arg → pane, or NULL when absent/unknown. *missing tells which. */
-static lmux_pane *arg_pane(lmux_app *app, const char *args_json, bool *given) {
-    char pid[64] = {0};
-    json_extract_string(args_json, "pane_id", pid, sizeof pid);
-    if (given) *given = pid[0] != 0;
-    return pid[0] ? app_find_pane(app, (lmux_id)atol(pid)) : NULL;
-}
-
-#define PANE_NOT_FOUND_JSON \
-    "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"pane not found\"}}"
-
-/* Append printf-style output to a dispatch reply, growing the buffer to fit.
- *
- * Replies used to be built with snprintf(result + written, result_cap -
- * written, ...) and `written += <return value>`. snprintf returns the length
- * it WOULD have written, so an over-long value (more likely now that user text
- * is JSON-escaped) truncated the reply mid-JSON and pushed `written` past
- * result_cap; the next `result_cap - written` then wrapped around to a huge
- * size_t and the following write overflowed the heap buffer. This measures
- * first, reallocs when needed, and only then writes. On OOM the fragment is
- * dropped and the reply stays NUL-terminated. Returns the new length. */
-static int result_appendf(char **res, size_t *cap, int *written, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-static int result_appendf(char **res, size_t *cap, int *written, const char *fmt, ...) {
-    size_t w = *written > 0 ? (size_t)*written : 0;
-    if (*cap == 0 || w >= *cap) w = *cap ? *cap - 1 : 0;
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(*res + w, *cap - w, fmt, ap);
-    va_end(ap);
-    if (n < 0) { (*res)[w] = 0; *written = (int)w; return *written; }
-    if ((size_t)n >= *cap - w) {
-        size_t need = w + (size_t)n + 1;
-        size_t ncap = *cap * 2 > need ? *cap * 2 : need + 4096;
-        char *t = realloc(*res, ncap);
-        if (!t) { (*res)[w] = 0; *written = (int)w; return *written; }
-        *res = t;
-        *cap = ncap;
-        va_start(ap, fmt);
-        vsnprintf(*res + w, *cap - w, fmt, ap);
-        va_end(ap);
-    }
-    *written = (int)(w + (size_t)n);
-    return *written;
-}
-#define RESULT_APPENDF(...) result_appendf(&result, &result_cap, &written, __VA_ARGS__)
-#define RESULT_SETF(...)    (written = 0, result_appendf(&result, &result_cap, &written, __VA_ARGS__))
-
-/* Commands removed because they reported success without doing anything
- * (simulated weather, in-memory "cloud VMs", a dispatch that dispatched
- * nothing, push notifications that were never sent, an auth stub), and the
- * calendar/email importers, which moved to the optional lmux-feeds
- * extension (extensions/feeds/). They answer with code "removed" for one
- * release so scripts fail loudly instead of hitting "unknown_command".
- * Returns the message to send, or NULL if `cmd` was not removed. */
-static const char *removed_command_message(const char *cmd) {
-    static const struct { const char *prefix; bool exact; const char *msg; } gone[] = {
-        { "calendar.", false, "moved to the optional lmux-feeds extension (extensions/feeds/README.md)" },
-        { "email.",    false, "moved to the optional lmux-feeds extension (extensions/feeds/README.md)" },
-        { "weather.",  false, "removed: it returned simulated weather data" },
-        { "cloud.vms.", false, "removed: it created no real VMs" },
-        { "companion.", false, "removed: it never contacted a device" },
-        { "team.",     false, "removed: team.dispatch dispatched nothing" },
-        { "auth",        true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
-        { "auth_status", true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
-        { "auth.login",  true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
-        { "auth_login",  true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
-        { "auth.logout", true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
-        { "auth_logout", true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
-    };
-    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) {
-        if (gone[i].exact ? strcmp(cmd, gone[i].prefix) == 0
-                          : strncmp(cmd, gone[i].prefix, strlen(gone[i].prefix)) == 0)
-            return gone[i].msg;
-    }
-    return NULL;
-}
-
-/* ------------------------------------------------------------------ */
-/* Command handlers                                                    */
-/* ------------------------------------------------------------------ */
-
-/* Each command is a function looked up in cmd_table (sorted, bsearch). The
- * handler bodies are the blocks of the old strcmp chain, unchanged: CMD_BEGIN
- * binds the names they use (app, cmd, args_json and the reply buffer), and
- * `goto done` still means "reply is ready". A handler that falls off its end
- * answers unknown_command, as falling through the chain did. */
-typedef struct {
-    lmux_app   *app;
-    const char *cmd;
-    const char *args_json;
-    char       *result;
-    size_t      result_cap;
-    int         written;
-} lmux_cmd_ctx;
-
-enum { CMD_FALLTHROUGH = 0, CMD_DONE = 1, CMD_OOM = 2 };
-
-#define CMD_BEGIN \
-    lmux_app *app = c->app; const char *cmd = c->cmd; const char *args_json = c->args_json; \
-    char *result = c->result; size_t result_cap = c->result_cap; int written = c->written; \
-    (void)app; (void)cmd; (void)args_json;
-#define CMD_SAVE (c->result = result, c->result_cap = result_cap, c->written = written)
-
-/* The handler has already freed `result`: reply with an oom error and skip
- * the dispatcher's epilogue, as the chain's `return strdup(...)` did. */
-#define CMD_RETURN_OOM do { \
-    c->result = strdup("{\"ok\":false,\"error\":{\"code\":\"oom\",\"message\":\"out of memory\"}}"); \
-    return CMD_OOM; \
-} while (0)
-
-/* Grow the reply buffer when nearing capacity. Out of memory replaces the
- * reply with an oom error and skips the dispatcher's epilogue, as before. */
-#define RESULT_GROW do { \
-    if ((size_t)written + 1024 >= result_cap) { \
-        result_cap = (size_t)written * 2 + 4096; \
-        char *_tmp = realloc(result, result_cap); \
-        if (!_tmp) { free(result); CMD_RETURN_OOM; } \
-        result = _tmp; \
-    } \
-} while(0)
-
-/* Escape `in` for a JSON string. Uses lmux_json_esc's rotating
- * thread-local buffers, so several JESC() calls can appear in one
- * snprintf. */
-#define JESC(in) lmux_json_esc(in)
-
-/* --- workspace.create --- */
-static int cmd_workspace_create(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char title[256] = "Workspace";
-        char group[256] = {0};
-        json_extract_string(args_json, "title", title, sizeof title);
-        json_extract_string(args_json, "group", group, sizeof group);
-        
-        lmux_workspace *ws = lmux_workspace_create(app, title);
-        if (ws) {
-            /* If group specified, add workspace to session group */
-            if (group[0]) {
-                lmux_session_group *g = session_group_create(app, group);
-                if (g) {
-                    ws->group_id = g->id;
-                    session_group_add_workspace(app, g->id, ws->id);
-                    session_group_emit_control(app, g->id, "created");
-                }
-            }
-            
-            RESULT_SETF(
-                "{\"ok\":true,\"result\":{\"id\":%u,\"title\":\"%s\"}}",
-                ws->id, JESC(ws->title));
-            lmux_event_push(app, "workspace.created", "workspace", "\"id\":%u,\"title\":\"%s\"", ws->id, lmux_json_esc(ws->title));
-            /* ISS-0029: control fan-out (framing layer only, no dispatch). */
-            {
-                char _ct[256], _cl[320];
-                control_sanitize(_ct, sizeof _ct, ws->title);
-                snprintf(_cl, sizeof _cl, "%%session-changed %u %s", ws->id, _ct);
-                control_emit("session", _cl);
-            }
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"create_failed\",\"message\":\"failed to create workspace\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
 
 /* --- session.group.list --- */
-static int cmd_session_group_list(lmux_cmd_ctx *c) {
+int cmd_session_group_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF( "{\"ok\":true,\"result\":{\"groups\":[");
@@ -5060,531 +4464,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- workspace.list --- */
-static int cmd_workspace_list(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        RESULT_SETF( "{\"ok\":true,\"result\":{\"workspaces\":[");
-        for (size_t i = 0; i < app->workspaces.len; i++) {
-            lmux_workspace *ws = app->workspaces.items[i];
-            RESULT_GROW;
-            char _te[512], _ce[1024], _be[256], _le[1024];
-            if (i > 0) RESULT_APPENDF( ",");
-            /* unread/waiting/last_notify feed the sidebar's attention dot. */
-            RESULT_APPENDF(
-                "{\"id\":%u,\"title\":\"%s\",\"cwd\":\"%s\",\"git_branch\":\"%s\","
-                "\"unread\":%s,\"waiting\":%s,\"last_notify\":\"%s\"}",
-                ws->id,
-                json_escape_str(_te, sizeof _te, ws->title),
-                json_escape_str(_ce, sizeof _ce, ws->cwd),
-                json_escape_str(_be, sizeof _be, ws->git_branch),
-                ws->unread ? "true" : "false",
-                ws->waiting ? "true" : "false",
-                json_escape_str(_le, sizeof _le, ws->last_notify));
-        }
-        RESULT_APPENDF( "]}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- workspace.close --- */
-static int cmd_workspace_close(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char id_str[64] = {0};
-        json_extract_string(args_json, "id", id_str, sizeof id_str);
-        if (id_str[0]) {
-            lmux_id wid = (lmux_id)atol(id_str);
-            lmux_workspace *ws = lmux_workspace_by_id(app, wid);
-            if (ws) {
-            lmux_event_push(app, "workspace.closed", "workspace", "\"id\":%u", wid);
-                lmux_workspace_close(app, ws);
-                RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-                /* ISS-0029: control fan-out. */
-                {
-                    char _cl[128];
-                    snprintf(_cl, sizeof _cl, "%%session-changed %u closed", wid);
-                    control_emit("session", _cl);
-                }
-            } else {
-                RESULT_SETF(
-                    "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-            }
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- workspace.select --- */
-static int cmd_workspace_select(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char id_str[64] = {0};
-        json_extract_string(args_json, "id", id_str, sizeof id_str);
-        if (id_str[0]) {
-            lmux_id wid = (lmux_id)atol(id_str);
-            lmux_workspace *ws = lmux_workspace_by_id(app, wid);
-            if (ws) {
-                for (size_t i = 0; i < app->workspaces.len; i++) {
-                    ((lmux_workspace *)app->workspaces.items[i])->focused = false;
-                }
-                app->ws_last = app->ws_current;
-                app->ws_current = ws;
-                ws->focused = true;
-                RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-                /* ISS-0029: control fan-out. */
-                {
-                    char _ct[256], _cl[320];
-                    control_sanitize(_ct, sizeof _ct, ws->title);
-                    snprintf(_cl, sizeof _cl, "%%session-changed %u %s", ws->id, _ct);
-                    control_emit("session", _cl);
-                }
-            } else {
-                RESULT_SETF(
-                    "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-            }
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- workspace.current --- */
-static int cmd_workspace_current(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        lmux_workspace *ws = lmux_workspace_focused(app);
-        if (ws) {
-            char _te[512], _ce[1024], _be[256];
-            RESULT_SETF(
-                "{\"ok\":true,\"result\":{\"id\":%u,\"title\":\"%s\",\"cwd\":\"%s\",\"git_branch\":\"%s\"}}",
-                ws->id,
-                json_escape_str(_te, sizeof _te, ws->title),
-                json_escape_str(_ce, sizeof _ce, ws->cwd),
-                json_escape_str(_be, sizeof _be, ws->git_branch));
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"no workspaces\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- workspace.rename --- */
-static int cmd_workspace_rename(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char id_str[64] = {0}, title[256] = {0};
-        json_extract_string(args_json, "id", id_str, sizeof id_str);
-        json_extract_string(args_json, "title", title, sizeof title);
-        if (id_str[0] && title[0]) {
-            lmux_id wid = (lmux_id)atol(id_str);
-            lmux_workspace *ws = lmux_workspace_by_id(app, wid);
-            if (ws) {
-                lmux_workspace_set_title(ws, title);
-                RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-                /* ISS-0029: control fan-out. */
-                {
-                    char _ct[256], _cl[320];
-                    control_sanitize(_ct, sizeof _ct, title);
-                    snprintf(_cl, sizeof _cl, "%%session-changed %u %s", wid, _ct);
-                    control_emit("session", _cl);
-                }
-            } else {
-                RESULT_SETF(
-                    "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-            }
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id and/or title\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.create --- */
-static int cmd_surface_create(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char ws_id[64] = {0}, title[128] = {0};
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        json_extract_string(args_json, "title", title, sizeof title);
-        lmux_workspace *ws = ws_id[0] ? lmux_workspace_by_id(app, (lmux_id)atol(ws_id))
-                                      : lmux_workspace_focused(app);
-        if (ws) {
-            lmux_surface *s = lmux_surface_create(ws, title[0] ? title : NULL);
-            if (s) {
-                lmux_pane *p0 = s->panes.len ? s->panes.items[0] : NULL;
-                RESULT_SETF(
-                    "{\"ok\":true,\"result\":{\"id\":%u,\"title\":\"%s\","
-                    "\"workspace_id\":%u,\"pane_id\":%u}}",
-                    s->id, JESC(s->title), ws->id, p0 ? p0->id : 0);
-                /* ISS-0029: a new surface changes the layout. */
-                {
-                    char _cl[128];
-                    snprintf(_cl, sizeof _cl, "%%layout-change %u %zu",
-                             s->id, s->panes.len);
-                    control_emit("layout", _cl);
-                }
-            } else {
-                RESULT_SETF(
-                    "{\"ok\":false,\"error\":{\"code\":\"create_failed\",\"message\":\"failed to create surface\"}}");
-            }
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.list --- */
-static int cmd_surface_list(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char ws_id[64] = {0};
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        lmux_workspace *ws = ws_id[0] ? lmux_workspace_by_id(app, (lmux_id)atol(ws_id))
-                                      : lmux_workspace_focused(app);
-        if (ws) {
-            RESULT_SETF( "{\"ok\":true,\"result\":{\"surfaces\":[");
-            for (size_t i = 0; i < ws->surfaces.len; i++) {
-                lmux_surface *s = ws->surfaces.items[i];
-                RESULT_GROW;
-                char _se[512];
-                if (i > 0) RESULT_APPENDF( ",");
-                /* Count how many workspaces this surface is linked to */
-                int linked_count = 1;  /* at least the current workspace */
-                for (size_t j = 0; j < app->workspaces.len; j++) {
-                    lmux_workspace *other_ws = app->workspaces.items[j];
-                    if (other_ws == ws) continue;
-                    for (size_t k = 0; k < other_ws->surfaces.len; k++) {
-                        if (other_ws->surfaces.items[k] == s) {
-                            linked_count++;
-                            break;
-                        }
-                    }
-                }
-                RESULT_APPENDF(
-                    "{\"id\":%u,\"title\":\"%s\",\"focused\":%s,\"linked_count\":%d}",
-                    s->id, json_escape_str(_se, sizeof _se, s->title), s->focused ? "true" : "false", linked_count);
-            }
-            RESULT_APPENDF( "]}}");
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"no workspaces\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.link --- */
-static int cmd_surface_link(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        int surface_id = 0, target_ws_id = 0;
-        json_extract_int(args_json, "surface_id", &surface_id);
-        json_extract_int(args_json, "target_workspace_id", &target_ws_id);
-        
-        if (surface_id == 0 || target_ws_id == 0) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing surface_id or target_workspace_id\"}}");
-            goto done;
-        }
-        
-        /* Find the surface in any workspace using the public API */
-        lmux_surface *surf = NULL;
-        lmux_workspace *source_ws = NULL;
-        for (size_t i = 0; i < app->workspaces.len; i++) {
-            lmux_workspace *ws = app->workspaces.items[i];
-            lmux_surface *s = lmux_surface_find_by_id(ws, (lmux_id)surface_id);
-            if (s) {
-                surf = s;
-                source_ws = ws;
-                break;
-            }
-        }
-        
-        if (!surf) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        
-        lmux_workspace *target_ws = lmux_workspace_by_id(app, (lmux_id)target_ws_id);
-        if (!target_ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"target workspace not found\"}}");
-            goto done;
-        }
-        
-        /* Check if both workspaces are in the same group */
-        if (source_ws->group_id == 0 || target_ws->group_id == 0 || 
-            source_ws->group_id != target_ws->group_id) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"workspaces must be in the same session group\"}}");
-            goto done;
-        }
-        
-        /* Check if surface is already linked to target workspace */
-        for (size_t i = 0; i < target_ws->surfaces.len; i++) {
-            if (target_ws->surfaces.items[i] == surf) {
-                RESULT_SETF(
-                    "{\"ok\":true,\"result\":{}}");  /* Already linked, idempotent */
-                goto done;
-            }
-        }
-        
-        /* Link the surface to target workspace */
-        vec_push(&target_ws->surfaces, surf);
-        surf->ref_count++;  /* Increment reference count */
-        
-        /* Emit control notification */
-        window_link_emit_control(app, (lmux_id)surface_id, (lmux_id)target_ws_id, true);
-        
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.unlink --- */
-static int cmd_surface_unlink(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        int surface_id = 0, ws_id = 0;
-        json_extract_int(args_json, "surface_id", &surface_id);
-        json_extract_int(args_json, "workspace_id", &ws_id);
-        
-        if (surface_id == 0 || ws_id == 0) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing surface_id or workspace_id\"}}");
-            goto done;
-        }
-        
-        lmux_workspace *ws = lmux_workspace_by_id(app, (lmux_id)ws_id);
-        if (!ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-            goto done;
-        }
-        
-        /* Find and remove the surface from this workspace's surfaces vector */
-        for (size_t i = 0; i < ws->surfaces.len; i++) {
-            lmux_surface *s = ws->surfaces.items[i];
-            if (s->id == (lmux_id)surface_id) {
-                vec_remove(&ws->surfaces, i);
-                
-                /* Decrement reference count and free if zero */
-                s->ref_count--;
-                if (s->ref_count <= 0) {
-                    /* Free the surface and its panes */
-                    for (size_t k = 0; k < s->panes.len; k++) {
-                        pane_kill_pty(s->panes.items[k]);
-                        pane_scrollback_free(s->panes.items[k]);
-                        free(s->panes.items[k]);
-                    }
-                    free(s->panes.items);
-                    free(s);
-                }
-                
-                /* Emit control notification */
-                window_link_emit_control(app, (lmux_id)surface_id, (lmux_id)ws_id, false);
-                
-                RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-                goto done;
-            }
-        }
-        
-        RESULT_SETF(
-            "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not linked to this workspace\"}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.close --- */
-static int cmd_surface_close(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char ws_id[64] = {0}, s_id[64] = {0};
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        json_extract_string(args_json, "id", s_id, sizeof s_id);
-        lmux_workspace *ws = ws_id[0] ? lmux_workspace_by_id(app, (lmux_id)atol(ws_id))
-                                      : lmux_workspace_focused(app);
-        if (!ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"no workspaces\"}}");
-            goto done;
-        }
-        if (s_id[0]) {
-            lmux_id sid = (lmux_id)atol(s_id);
-            for (size_t i = 0; i < ws->surfaces.len; i++) {
-                lmux_surface *s = ws->surfaces.items[i];
-                if (s->id == sid) {
-                    lmux_surface_close(ws, s);
-                    RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-                    /* ISS-0029: control fan-out. */
-                    {
-                        char _cl[128];
-                        snprintf(_cl, sizeof _cl, "%%layout-change %u closed", sid);
-                        control_emit("layout", _cl);
-                    }
-                    goto done;
-                }
-            }
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-        } else if (ws->surfaces.len > 0) {
-            /* tmux-like default: close the focused surface. */
-            lmux_surface *s = lmux_surface_focused(ws);
-            if (!s) s = ws->surfaces.items[0];
-            lmux_id cid = s->id;
-            lmux_surface_close(ws, s);
-            RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-            /* ISS-0029: control fan-out (id captured before close frees s). */
-            {
-                char _cl[128];
-                snprintf(_cl, sizeof _cl, "%%layout-change %u closed", cid);
-                control_emit("layout", _cl);
-            }
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"no surfaces\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.split (pane.split) --- */
-static int cmd_surface_split(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char ws_id[64] = {0}, s_id[64] = {0}, dir_str[16] = {0}, command[512] = {0};
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        json_extract_string(args_json, "surface_id", s_id, sizeof s_id);
-        json_extract_string(args_json, "direction", dir_str, sizeof dir_str);
-        json_extract_string(args_json, "command", command, sizeof command);
-        bool pane_given = false;
-        lmux_pane *target = arg_pane(app, args_json, &pane_given);
-        if (pane_given && !target) {
-            RESULT_SETF( PANE_NOT_FOUND_JSON);
-            goto done;
-        }
-        lmux_workspace *ws = target ? target->owner
-                           : ws_id[0] ? lmux_workspace_by_id(app, (lmux_id)atol(ws_id))
-                                      : lmux_workspace_focused(app);
-        if (!ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-            goto done;
-        }
-        lmux_surface *s = NULL;
-        if (target) {
-            s = target->surface;
-        } else if (s_id[0]) {
-            lmux_id sid = (lmux_id)atol(s_id);
-            for (size_t i = 0; i < ws->surfaces.len; i++) {
-                if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                    s = ws->surfaces.items[i];
-                    break;
-                }
-            }
-        } else {
-            s = lmux_surface_focused(ws);
-            if (!s && ws->surfaces.len > 0) s = ws->surfaces.items[0];
-        }
-        if (!s) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        lmux_split_dir dir = LMUX_SPLIT_HORIZONTAL;
-        if (strcmp(dir_str, "vertical") == 0 || strcmp(dir_str, "v") == 0) {
-            dir = LMUX_SPLIT_VERTICAL;
-        }
-        lmux_pane *p = pane_split_ex(ws, s, target, dir, command[0] ? command : NULL, true);
-        if (!p) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"create_failed\",\"message\":\"failed to split\"}}");
-            goto done;
-        }
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"id\":%u,\"kind\":\"%s\",\"surface_id\":%u,"
-            "\"workspace_id\":%u,\"target_pane_id\":%u,\"direction\":\"%s\"}}",
-            p->id, lmux_json_esc(p->kind), s->id, ws->id, p->split_from,
-            dir == LMUX_SPLIT_VERTICAL ? "v" : "h");
-        /* ISS-0029: control fan-out. */
-        {
-            char _cl[128];
-            snprintf(_cl, sizeof _cl, "%%layout-change %u %zu",
-                     s->id, s->panes.len);
-            control_emit("layout", _cl);
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- pane.close {id} (kill-pane) --- */
-static int cmd_pane_close(lmux_cmd_ctx *c) {
+int cmd_pane_close(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char p_id[64] = {0};
@@ -5632,7 +4513,7 @@ done:
 }
 
 /* --- pane.list --- */
-static int cmd_pane_list(lmux_cmd_ctx *c) {
+int cmd_pane_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0};
@@ -5706,7 +4587,7 @@ done:
 }
 
 /* --- pane.focus --- */
-static int cmd_pane_focus(lmux_cmd_ctx *c) {
+int cmd_pane_focus(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -5750,7 +4631,7 @@ done:
 }
 
 /* --- pane.resize --- */
-static int cmd_pane_resize(lmux_cmd_ctx *c) {
+int cmd_pane_resize(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, s_id[64] = {0}, dir_str[16] = {0};
@@ -5798,7 +4679,7 @@ done:
 }
 
 /* --- pane.focus_dir --- */
-static int cmd_pane_focus_dir(lmux_cmd_ctx *c) {
+int cmd_pane_focus_dir(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char dx_str[16] = {0}, dy_str[16] = {0};
@@ -5830,7 +4711,7 @@ done:
 }
 
 /* --- pane.set_remain_on_exit --- */
-static int cmd_pane_set_remain_on_exit(lmux_cmd_ctx *c) {
+int cmd_pane_set_remain_on_exit(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0}, val_str[16] = {0};
@@ -5871,7 +4752,7 @@ done:
 }
 
 /* --- pane.get_remain_on_exit --- */
-static int cmd_pane_get_remain_on_exit(lmux_cmd_ctx *c) {
+int cmd_pane_get_remain_on_exit(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -5909,36 +4790,11 @@ done:
     return CMD_DONE;
 }
 
-/* --- workspace.refresh --- */
-static int cmd_workspace_refresh(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char ws_id[64] = {0};
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        lmux_workspace *ws = ws_id[0] ? lmux_workspace_by_id(app, (lmux_id)atol(ws_id))
-                                      : lmux_workspace_focused(app);
-        if (!ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-            goto done;
-        }
-        lmux_workspace_refresh(ws);
-        lmux_event_push(app, "workspace.refreshed", "workspace", "\"id\":%u", ws->id);
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- read-screen --- */
 /* `capture_pane` is accepted because build_json_command() in the CLI
      * rewrites every hyphen to an underscore, so the documented `capture-pane`
      * arrives here spelled `capture_pane`. Same reason `read_screen` exists. */
-static int cmd_read_screen(lmux_cmd_ctx *c) {
+int cmd_read_screen(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, s_id[64] = {0};
@@ -6037,7 +4893,7 @@ done:
 
 /* --- buffer commands --- */
 /* buffer.set - set buffer contents */
-static int cmd_buffer_set(lmux_cmd_ctx *c) {
+int cmd_buffer_set(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0}, data[65536] = {0};
@@ -6061,7 +4917,7 @@ done:
 }
 
 /* buffer.get - get buffer contents */
-static int cmd_buffer_get(lmux_cmd_ctx *c) {
+int cmd_buffer_get(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0};
@@ -6113,7 +4969,7 @@ done:
 }
 
 /* buffer.list - list all buffers */
-static int cmd_buffer_list(lmux_cmd_ctx *c) {
+int cmd_buffer_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char *names[256];
@@ -6139,7 +4995,7 @@ done:
 }
 
 /* buffer.delete - delete a buffer */
-static int cmd_buffer_delete(lmux_cmd_ctx *c) {
+int cmd_buffer_delete(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0};
@@ -6162,7 +5018,7 @@ done:
 }
 
 /* buffer.save - save buffer to file */
-static int cmd_buffer_save(lmux_cmd_ctx *c) {
+int cmd_buffer_save(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0}, path[512] = {0};
@@ -6190,7 +5046,7 @@ done:
 }
 
 /* buffer.load - load buffer from file */
-static int cmd_buffer_load(lmux_cmd_ctx *c) {
+int cmd_buffer_load(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0}, path[512] = {0};
@@ -6218,7 +5074,7 @@ done:
 }
 
 /* buffer.capture_pane - capture pane content into buffer */
-static int cmd_buffer_capture_pane(lmux_cmd_ctx *c) {
+int cmd_buffer_capture_pane(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, s_id[64] = {0}, buf_name[64] = {0};
@@ -6293,7 +5149,7 @@ done:
 }
 
 /* buffer.limit - set/get buffer limit */
-static int cmd_buffer_limit(lmux_cmd_ctx *c) {
+int cmd_buffer_limit(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char limit_str[32] = {0};
@@ -6316,7 +5172,7 @@ done:
 }
 
 /* buffer.count - get buffer count */
-static int cmd_buffer_count(lmux_cmd_ctx *c) {
+int cmd_buffer_count(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         size_t count = lmux_buffer_count(app);
@@ -6331,7 +5187,7 @@ done:
 }
 
 /* --- surface.send_text --- */
-static int cmd_surface_send_text(lmux_cmd_ctx *c) {
+int cmd_surface_send_text(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, s_id[64] = {0}, text[4096] = {0};
@@ -6412,7 +5268,7 @@ done:
 }
 
 /* --- notification.create --- */
-static int cmd_notification_create(lmux_cmd_ctx *c) {
+int cmd_notification_create(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char text[1024] = {0};
@@ -6458,7 +5314,7 @@ done:
 }
 
 /* --- notification.list --- */
-static int cmd_notification_list(lmux_cmd_ctx *c) {
+int cmd_notification_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF( "{\"ok\":true,\"result\":{\"notifications\":[");
@@ -6485,7 +5341,7 @@ done:
 }
 
 /* --- notification.clear --- */
-static int cmd_notification_clear(lmux_cmd_ctx *c) {
+int cmd_notification_clear(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         for (size_t i = 0; i < app->notifications.len; i++) {
@@ -6504,7 +5360,7 @@ done:
 }
 
 /* --- notification.mark_read --- */
-static int cmd_notification_mark_read(lmux_cmd_ctx *c) {
+int cmd_notification_mark_read(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char seq_str[64] = {0}, mr_ws[32] = {0};
@@ -6539,7 +5395,7 @@ done:
 }
 
 /* --- notification.ring.add --- */
-static int cmd_notification_ring_add(lmux_cmd_ctx *c) {
+int cmd_notification_ring_add(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char pane_id_str[64] = {0}, reason[256] = {0};
@@ -6567,7 +5423,7 @@ done:
 }
 
 /* --- notification.ring.clear --- */
-static int cmd_notification_ring_clear(lmux_cmd_ctx *c) {
+int cmd_notification_ring_clear(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char pane_id_str[64] = {0};
@@ -6594,7 +5450,7 @@ done:
 }
 
 /* --- notification.ring.list --- */
-static int cmd_notification_ring_list(lmux_cmd_ctx *c) {
+int cmd_notification_ring_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         size_t count = lmux_notification_ring_count(app);
@@ -6610,7 +5466,7 @@ done:
 }
 
 /* --- notification.hooks.add --- */
-static int cmd_notification_hooks_add(lmux_cmd_ctx *c) {
+int cmd_notification_hooks_add(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char event[64] = {0}, filter[256] = {0}, transform[512] = {0}, redirect[256] = {0};
@@ -6644,7 +5500,7 @@ done:
 }
 
 /* --- notification.hooks.remove --- */
-static int cmd_notification_hooks_remove(lmux_cmd_ctx *c) {
+int cmd_notification_hooks_remove(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char event[64] = {0};
@@ -6670,7 +5526,7 @@ done:
 }
 
 /* --- notification.hooks.list --- */
-static int cmd_notification_hooks_list(lmux_cmd_ctx *c) {
+int cmd_notification_hooks_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         size_t count = lmux_notification_hook_count(app);
@@ -6685,169 +5541,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- surface.focus --- */
-static int cmd_surface_focus(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id[64] = {0}, ws_id[64] = {0};
-        json_extract_string(args_json, "id", s_id, sizeof s_id);
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        if (!s_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id\"}}");
-            goto done;
-        }
-        lmux_id sid = (lmux_id)atol(s_id);
-        lmux_surface *found = NULL;
-        lmux_workspace *found_ws = NULL;
-        if (ws_id[0]) {
-            lmux_workspace *ws = lmux_workspace_by_id(app, (lmux_id)atol(ws_id));
-            if (ws) {
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                        found = ws->surfaces.items[i];
-                        found_ws = ws;
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (size_t w = 0; w < app->workspaces.len && !found; w++) {
-                lmux_workspace *ws = app->workspaces.items[w];
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                        found = ws->surfaces.items[i];
-                        found_ws = ws;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!found || !found_ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        for (size_t i = 0; i < found_ws->surfaces.len; i++) {
-            ((lmux_surface *)found_ws->surfaces.items[i])->focused = false;
-        }
-        found->focused = true;
-        lmux_event_push(app, "surface.focused", "surface", "\"id\":%u", found->id);
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.send_key --- */
-static int cmd_surface_send_key(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char ws_id[64] = {0}, s_id[64] = {0}, text[4096] = {0};
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        json_extract_string(args_json, "surface_id", s_id, sizeof s_id);
-        json_extract_string(args_json, "text", text, sizeof text);
-        lmux_workspace *ws = ws_id[0] ? lmux_workspace_by_id(app, (lmux_id)atol(ws_id))
-                                      : lmux_workspace_focused(app);
-        if (!ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-            goto done;
-        }
-        lmux_surface *s = NULL;
-        if (s_id[0]) {
-            lmux_id sid = (lmux_id)atol(s_id);
-            for (size_t i = 0; i < ws->surfaces.len; i++) {
-                if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                    s = ws->surfaces.items[i];
-                    break;
-                }
-            }
-        } else {
-            s = lmux_surface_focused(ws);
-        }
-        if (!s) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        if (!text[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing text\"}}");
-            goto done;
-        }
-        lmux_pane *p = NULL;
-        for (size_t i = 0; i < s->panes.len; i++) {
-            lmux_pane *cp = s->panes.items[i];
-            if (cp->focused) { p = cp; break; }
-        }
-        if (!p && s->panes.len > 0) p = s->panes.items[0];
-        if (p) {
-            lmux_pane_send_keys(p, text);
-            RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"no panes\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- workspace.reorder --- */
-static int cmd_workspace_reorder(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char from_str[64] = {0}, to_str[64] = {0};
-        json_extract_string(args_json, "from_index", from_str, sizeof from_str);
-        json_extract_string(args_json, "to_index", to_str, sizeof to_str);
-        if (!from_str[0] || !to_str[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing from_index and/or to_index\"}}");
-            goto done;
-        }
-        size_t from = (size_t)atol(from_str);
-        size_t to = (size_t)atol(to_str);
-        size_t len = app->workspaces.len;
-        if (from >= len || to >= len) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"out_of_range\",\"message\":\"index out of range\"}}");
-            goto done;
-        }
-        if (from == to) {
-            RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-            goto done;
-        }
-        void *tmp = app->workspaces.items[from];
-        if (from < to) {
-            memmove(&app->workspaces.items[from], &app->workspaces.items[from + 1],
-                    (to - from) * sizeof(void *));
-        } else {
-            memmove(&app->workspaces.items[to + 1], &app->workspaces.items[to],
-                    (from - to) * sizeof(void *));
-        }
-        lmux_event_push(app, "workspace.reordered", "workspace", NULL);
-        app->workspaces.items[to] = tmp;
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- snapshot.save [path] --- */
-static int cmd_snapshot_save(lmux_cmd_ctx *c) {
+int cmd_snapshot_save(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char req[1024] = {0};
@@ -6891,7 +5586,7 @@ done:
 }
 
 /* --- snapshot.load [path] --- */
-static int cmd_snapshot_load(lmux_cmd_ctx *c) {
+int cmd_snapshot_load(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char req[1024] = {0};
@@ -6954,277 +5649,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- move-surface --- */
-static int cmd_move_surface(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id[64] = {0}, target_ws_id[64] = {0}, source_ws_id[64] = {0};
-        json_extract_string(args_json, "id", s_id, sizeof s_id);
-        json_extract_string(args_json, "target_workspace_id", target_ws_id, sizeof target_ws_id);
-        json_extract_string(args_json, "workspace_id", source_ws_id, sizeof source_ws_id);
-        if (!s_id[0] || !target_ws_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id and/or target_workspace_id\"}}");
-            goto done;
-        }
-        lmux_id sid = (lmux_id)atol(s_id);
-        lmux_workspace *src_ws = source_ws_id[0] ? lmux_workspace_by_id(app, (lmux_id)atol(source_ws_id))
-                                                : NULL;
-        lmux_workspace *dst_ws = lmux_workspace_by_id(app, (lmux_id)atol(target_ws_id));
-        if (!dst_ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"target workspace not found\"}}");
-            goto done;
-        }
-        lmux_surface *found_s = NULL;
-        lmux_workspace *found_ws = NULL;
-        /* Search workspaces for the surface */
-        for (size_t w = 0; w < app->workspaces.len && !found_s; w++) {
-            lmux_workspace *cws = app->workspaces.items[w];
-            if (src_ws && cws != src_ws) continue;
-            for (size_t i = 0; i < cws->surfaces.len; i++) {
-                if (((lmux_surface *)cws->surfaces.items[i])->id == sid) {
-                    found_s = cws->surfaces.items[i];
-                    found_ws = cws;
-                    break;
-                }
-            }
-        }
-        if (!found_s || !found_ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        if (found_ws == dst_ws) {
-            RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-            goto done;
-        }
-        /* Remove from source workspace */
-        for (size_t i = 0; i < found_ws->surfaces.len; i++) {
-            if (found_ws->surfaces.items[i] == found_s) {
-                vec_remove(&found_ws->surfaces, i);
-                break;
-            }
-        }
-        /* Add to target workspace */
-        vec_push(&dst_ws->surfaces, found_s);
-        lmux_event_push(app, "surface.moved", "surface", "\"id\":%u,\"target_ws\":%u", found_s->id, dst_ws->id);
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.rename --- */
-static int cmd_surface_rename(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id[64] = {0}, title[256] = {0}, ws_id[64] = {0};
-        json_extract_string(args_json, "id", s_id, sizeof s_id);
-        json_extract_string(args_json, "title", title, sizeof title);
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        if (!s_id[0] || !title[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id and/or title\"}}");
-            goto done;
-        }
-        lmux_id sid = (lmux_id)atol(s_id);
-        lmux_surface *found = NULL;
-        if (ws_id[0]) {
-            lmux_workspace *ws = lmux_workspace_by_id(app, (lmux_id)atol(ws_id));
-            if (ws) {
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                        found = ws->surfaces.items[i];
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (size_t w = 0; w < app->workspaces.len && !found; w++) {
-                lmux_workspace *ws = app->workspaces.items[w];
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                        found = ws->surfaces.items[i];
-                        break;
-                    }
-                }
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        snprintf(found->title, sizeof found->title, "%s", title);
-        lmux_event_push(app, "surface.renamed", "surface", "\"id\":%u,\"title\":\"%s\"", found->id, lmux_json_esc(title));
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.set_sync_panes --- */
-static int cmd_surface_set_sync_panes(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id[64] = {0}, ws_id[64] = {0};
-        bool enabled = false;
-        lmux_id sid = 0;
-        /* Try numeric id first, then string */
-        int id_val = 0;
-        if (json_extract_int(args_json, "id", &id_val)) {
-            sid = (lmux_id)id_val;
-        } else {
-            json_extract_string(args_json, "id", s_id, sizeof s_id);
-            if (s_id[0]) sid = (lmux_id)atol(s_id);
-        }
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        json_extract_bool(args_json, "enabled", &enabled);
-        if (sid == 0) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id\"}}");
-            goto done;
-        }
-        lmux_surface *found = NULL;
-        if (ws_id[0]) {
-            lmux_workspace *ws = lmux_workspace_by_id(app, (lmux_id)atol(ws_id));
-            if (ws) {
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                        found = ws->surfaces.items[i];
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (size_t w = 0; w < app->workspaces.len && !found; w++) {
-                lmux_workspace *ws = app->workspaces.items[w];
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                        found = ws->surfaces.items[i];
-                        break;
-                    }
-                }
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        if (found->synchronize_panes != enabled) {
-            found->synchronize_panes = enabled;
-            /* Fire hook */
-            hook_dispatch_simple(app, "after-sync-panes-changed", found->id);
-            /* Control notification: %synchronize-panes-changed <surface-id> <0|1> */
-            {
-                char line[128];
-                snprintf(line, sizeof line, "%%synchronize-panes-changed %u %d", found->id, enabled ? 1 : 0);
-                control_emit("pane", line);
-            }
-        }
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"synchronize_panes\":%s}}", enabled ? "true" : "false");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.set_window_size --- */
-static int cmd_surface_set_window_size(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id[64] = {0}, ws_id[64] = {0}, policy_str[32] = {0};
-        lmux_id sid = 0;
-        /* Try numeric id first, then string */
-        int id_val = 0;
-        if (json_extract_int(args_json, "id", &id_val)) {
-            sid = (lmux_id)id_val;
-        } else {
-            json_extract_string(args_json, "id", s_id, sizeof s_id);
-            if (s_id[0]) sid = (lmux_id)atol(s_id);
-        }
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        json_extract_string(args_json, "policy", policy_str, sizeof policy_str);
-        if (sid == 0 || !policy_str[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id and/or policy\"}}");
-            goto done;
-        }
-        lmux_window_size_policy policy = LMUX_WINDOW_SIZE_MANUAL;
-        if (strcmp(policy_str, "largest") == 0) policy = LMUX_WINDOW_SIZE_LARGEST;
-        else if (strcmp(policy_str, "smallest") == 0) policy = LMUX_WINDOW_SIZE_SMALLEST;
-        else if (strcmp(policy_str, "latest") == 0) policy = LMUX_WINDOW_SIZE_LATEST;
-        else if (strcmp(policy_str, "manual") == 0) policy = LMUX_WINDOW_SIZE_MANUAL;
-        else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"policy must be manual|largest|smallest|latest\"}}");
-            goto done;
-        }
-        lmux_surface *found = NULL;
-        if (ws_id[0]) {
-            lmux_workspace *ws = lmux_workspace_by_id(app, (lmux_id)atol(ws_id));
-            if (ws) {
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                        found = ws->surfaces.items[i];
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (size_t w = 0; w < app->workspaces.len && !found; w++) {
-                lmux_workspace *ws = app->workspaces.items[w];
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    if (((lmux_surface *)ws->surfaces.items[i])->id == sid) {
-                        found = ws->surfaces.items[i];
-                        break;
-                    }
-                }
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        if (found->window_size_policy != policy) {
-            found->window_size_policy = policy;
-            /* Fire hook */
-            hook_dispatch_simple(app, "after-window-size-changed", found->id);
-            /* Control notification: %window-size-changed <surface-id> <policy> */
-            {
-                char line[128];
-                snprintf(line, sizeof line, "%%window-size-changed %u %d", found->id, policy);
-                control_emit("pane", line);
-            }
-        }
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"window_size_policy\":%d}}", policy);
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- tree --- */
-static int cmd_tree(lmux_cmd_ctx *c) {
+int cmd_tree(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         /* H4 fix: pre-allocate buffer based on workspace/surface/pane counts.
@@ -7285,7 +5711,7 @@ done:
 }
 
 /* --- ssh --- */
-static int cmd_ssh(lmux_cmd_ctx *c) {
+int cmd_ssh(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char host[256] = {0}, port_str[16] = {0};
@@ -7320,7 +5746,7 @@ done:
 }
 
 /* --- display-message --- */
-static int cmd_display_message(lmux_cmd_ctx *c) {
+int cmd_display_message(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char msg[1024] = {0};
@@ -7338,7 +5764,7 @@ done:
 }
 
 /* --- last-pane --- */
-static int cmd_last_pane(lmux_cmd_ctx *c) {
+int cmd_last_pane(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         /* Drop the pointer if its pane no longer exists in any live workspace
@@ -7382,88 +5808,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- next-window --- */
-static int cmd_next_window(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        if (app->workspaces.len > 0) {
-            size_t idx = 0;
-            for (size_t i = 0; i < app->workspaces.len; i++) {
-                if (app->workspaces.items[i] == app->ws_current) {
-                    idx = (i + 1) % app->workspaces.len;
-                    break;
-                }
-            }
-            for (size_t i = 0; i < app->workspaces.len; i++) {
-                ((lmux_workspace *)app->workspaces.items[i])->focused = false;
-            }
-            app->ws_last = app->ws_current;
-            app->ws_current = app->workspaces.items[idx];
-            app->ws_current->focused = true;
-        }
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- previous-window --- */
-static int cmd_previous_window(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        if (app->workspaces.len > 0) {
-            size_t idx = 0;
-            for (size_t i = 0; i < app->workspaces.len; i++) {
-                if (app->workspaces.items[i] == app->ws_current) {
-                    idx = (i + app->workspaces.len - 1) % app->workspaces.len;
-                    break;
-                }
-            }
-            for (size_t i = 0; i < app->workspaces.len; i++) {
-                ((lmux_workspace *)app->workspaces.items[i])->focused = false;
-            }
-            app->ws_last = app->ws_current;
-            app->ws_current = app->workspaces.items[idx];
-            app->ws_current->focused = true;
-        }
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- last-window --- */
-static int cmd_last_window(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        if (app->ws_last) {
-            for (size_t i = 0; i < app->workspaces.len; i++) {
-                ((lmux_workspace *)app->workspaces.items[i])->focused = false;
-            }
-            app->ws_current = app->ws_last;
-            app->ws_current->focused = true;
-            app->ws_last = NULL;
-        }
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- ping --- */
-static int cmd_ping(lmux_cmd_ctx *c) {
+int cmd_ping(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -7478,7 +5824,7 @@ done:
 }
 
 /* --- health.live --- Process is responding. */
-static int cmd_health_live(lmux_cmd_ctx *c) {
+int cmd_health_live(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -7494,7 +5840,7 @@ done:
 }
 
 /* --- health.ready --- All dependencies healthy. */
-static int cmd_health_ready(lmux_cmd_ctx *c) {
+int cmd_health_ready(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         /* Check: app running, workspaces accessible, server listening. */
@@ -7515,7 +5861,7 @@ done:
 }
 
 /* --- metrics --- Server metrics (Prometheus-style). */
-static int cmd_metrics(lmux_cmd_ctx *c) {
+int cmd_metrics(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -7537,7 +5883,7 @@ done:
 }
 
 /* --- logs --- Show recent logs with optional follow via SSE. */
-static int cmd_logs(lmux_cmd_ctx *c) {
+int cmd_logs(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         /* Optional level filter: debug|info|warn|error (case-insensitive).
@@ -7683,7 +6029,7 @@ done:
 /* --- http.info --- Port and token of the optional HTTP log server.
      * Only same-UID peers reach this socket, so this is how the owner (and
      * nobody else) learns the token. */
-static int cmd_http_info(lmux_cmd_ctx *c) {
+int cmd_http_info(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         int http_port = lmux_http_server_port();
@@ -7705,7 +6051,7 @@ done:
 }
 
 /* --- clear-history --- */
-static int cmd_clear_history(lmux_cmd_ctx *c) {
+int cmd_clear_history(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         lmux_workspace *ws = lmux_workspace_focused(app);
@@ -7728,7 +6074,7 @@ done:
 }
 
 /* --- respawn-pane --- */
-static int cmd_respawn_pane(lmux_cmd_ctx *c) {
+int cmd_respawn_pane(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char p_id[64] = {0};
@@ -7763,50 +6109,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- reorder-surface --- */
-static int cmd_reorder_surface(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id[64] = {0}, idx_str[16] = {0};
-        json_extract_string(args_json, "id", s_id, sizeof s_id);
-        json_extract_string(args_json, "index", idx_str, sizeof idx_str);
-        if (s_id[0] && idx_str[0]) {
-            size_t new_idx = (size_t)atol(idx_str);
-            lmux_workspace *ws = lmux_workspace_focused(app);
-            if (!ws && app->workspaces.len > 0) ws = app->workspaces.items[0];
-            if (ws) {
-                for (size_t i = 0; i < ws->surfaces.len; i++) {
-                    lmux_surface *s = ws->surfaces.items[i];
-                    if (s->id == (lmux_id)atol(s_id)) {
-                        if (new_idx >= ws->surfaces.len) new_idx = ws->surfaces.len - 1;
-                        if (i != new_idx) {
-                            void *tmp = ws->surfaces.items[i];
-                            if (i < new_idx) {
-                                memmove(&ws->surfaces.items[i], &ws->surfaces.items[i + 1],
-                                        (new_idx - i) * sizeof(void *));
-                            } else {
-                                memmove(&ws->surfaces.items[new_idx + 1], &ws->surfaces.items[new_idx],
-                                        (i - new_idx) * sizeof(void *));
-                            }
-                            ws->surfaces.items[new_idx] = tmp;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- swap-pane --- */
-static int cmd_swap_pane(lmux_cmd_ctx *c) {
+int cmd_swap_pane(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char id1[64] = {0}, id2[64] = {0};
@@ -7867,7 +6171,7 @@ done:
 }
 
 /* --- break-pane --- */
-static int cmd_break_pane(lmux_cmd_ctx *c) {
+int cmd_break_pane(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char p_id[64] = {0};
@@ -7909,7 +6213,7 @@ done:
 }
 
 /* --- join-pane --- */
-static int cmd_join_pane(lmux_cmd_ctx *c) {
+int cmd_join_pane(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char src_id[64] = {0}, dst_id[64] = {0};
@@ -7947,81 +6251,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- workspace.env --- */
-static int cmd_workspace_env(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char ws_id_str[64] = {0}, key[256] = {0}, value[4096] = {0};
-        json_extract_string(args_json, "workspace_id", ws_id_str, sizeof ws_id_str);
-        json_extract_string(args_json, "key", key, sizeof key);
-        json_extract_string(args_json, "value", value, sizeof value);
-
-        lmux_workspace *ws = lmux_workspace_focused(app);
-        if (ws_id_str[0]) ws = lmux_workspace_by_id(app, (lmux_id)atol(ws_id_str));
-
-        if (!ws) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"workspace not found\"}}");
-            goto done;
-        }
-
-        if (key[0] && value[0]) {
-            /* Set: find existing or add */
-            char entry[4352];
-            snprintf(entry, sizeof entry, "%s=%s", key, value);
-            int found = 0;
-            for (size_t ei = 0; ei < ws->env_vars.len; ei++) {
-                char *e = ws->env_vars.items[ei];
-                size_t klen = strlen(key);
-                if (strncmp(e, key, klen) == 0 && e[klen] == '=') {
-                    free(e);
-                    ws->env_vars.items[ei] = strdup(entry);
-                    found = 1;
-                    break;
-                }
-            }
-            if (!found) vec_push(&ws->env_vars, strdup(entry));
-            RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-            goto done;
-        } else if (key[0]) {
-            /* Get */
-            char val[4096] = {0};
-            for (size_t ei = 0; ei < ws->env_vars.len; ei++) {
-                char *e = ws->env_vars.items[ei];
-                size_t klen = strlen(key);
-                if (strncmp(e, key, klen) == 0 && e[klen] == '=') {
-                    snprintf(val, sizeof val, "%s", e + klen + 1);
-                    break;
-                }
-            }
-            RESULT_SETF(
-                "{\"ok\":true,\"result\":{\"value\":\"%s\"}}", lmux_json_esc(val));
-            goto done;
-        } else {
-            /* List all. Each key is cut at '=' BEFORE escaping: taking the
-             * length from the raw string and applying it to the escaped one
-             * printed the wrong length and could split an escape. */
-            RESULT_SETF("{\"ok\":true,\"result\":{\"env\":[");
-            for (size_t ei = 0; ei < ws->env_vars.len; ei++) {
-                const char *kv = ws->env_vars.items[ei];
-                const char *eq = strchr(kv, '=');
-                char key[512];
-                snprintf(key, sizeof key, "%.*s", eq ? (int)(eq - kv) : 0, kv);
-                RESULT_APPENDF("%s{\"key\":\"%s\"}", ei ? "," : "", lmux_json_esc(key));
-            }
-            RESULT_APPENDF("]}}");
-            goto done;
-        }
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- events --- */
-static int cmd_events(lmux_cmd_ctx *c) {
+int cmd_events(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name_filter[128] = {0}, cat_filter[128] = {0};
@@ -8052,7 +6283,7 @@ done:
 }
 
 /* --- control.attach (ISS-0029) --- */
-static int cmd_control_attach(lmux_cmd_ctx *c) {
+int cmd_control_attach(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         /* Persistence is handled by the server: when the first request on a
@@ -8071,7 +6302,7 @@ done:
 }
 
 /* --- refresh-client (ISS-0029) --- */
-static int cmd_refresh_client(lmux_cmd_ctx *c) {
+int cmd_refresh_client(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char sub[256] = {0}, unsub[64] = {0}, flags[256] = {0};
@@ -8163,7 +6394,7 @@ done:
 }
 
 /* --- help / list commands --- */
-static int cmd_help(lmux_cmd_ctx *c) {
+int cmd_help(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -8203,7 +6434,7 @@ done:
 }
 
 /* --- session.save --- */
-static int cmd_session_save(lmux_cmd_ctx *c) {
+int cmd_session_save(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         lmux_app_auto_save(app);
@@ -8219,7 +6450,7 @@ done:
 }
 
 /* --- session.restore --- */
-static int cmd_session_restore(lmux_cmd_ctx *c) {
+int cmd_session_restore(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         lmux_app_auto_restore(app);
@@ -8235,7 +6466,7 @@ done:
 }
 
 /* --- config.get --- */
-static int cmd_config_get(lmux_cmd_ctx *c) {
+int cmd_config_get(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char key[256] = {0};
@@ -8292,7 +6523,7 @@ done:
 }
 
 /* --- config.set --- */
-static int cmd_config_set(lmux_cmd_ctx *c) {
+int cmd_config_set(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char key[256] = {0}, value[4096] = {0};
@@ -8378,117 +6609,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- workspace.group.create --- */
-static int cmd_workspace_group_create(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char name[128] = {0};
-        json_extract_string(args_json, "name", name, sizeof name);
-        if (!name[0] || !app->config) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing name\"}}");
-            goto done;
-        }
-        lmux_workspace_group *g = lmux_workspace_group_create(app->config, name);
-        if (g) model_save_config(app);
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"name\":\"%s\"}}", lmux_json_esc(g ? g->name : name));
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- workspace.group.list --- */
-static int cmd_workspace_group_list(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        RESULT_SETF( "{\"ok\":true,\"result\":{\"groups\":[");
-        if (app->config) {
-            for (size_t i = 0; i < app->config->workspace_groups.len; i++) {
-                lmux_workspace_group *g = app->config->workspace_groups.items[i];
-                RESULT_GROW;
-                if (i > 0) RESULT_APPENDF( ",");
-                RESULT_APPENDF(
-                    "{\"name\":\"%s\",\"workspace_count\":%zu,\"workspace_ids\":[",
-                    lmux_json_esc(g->name), g->workspace_ids.len);
-                for (size_t j = 0; j < g->workspace_ids.len; j++) {
-                    RESULT_GROW;
-                    lmux_id *wid = g->workspace_ids.items[j];
-                    RESULT_APPENDF(
-                        "%s%u", j ? "," : "", (unsigned)*wid);
-                }
-                RESULT_GROW;
-                RESULT_APPENDF( "]}");
-            }
-        }
-        RESULT_APPENDF( "]}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- workspace.group.add --- */
-static int cmd_workspace_group_add(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char name[128] = {0}, ws_id_str[64] = {0};
-        json_extract_string(args_json, "name", name, sizeof name);
-        json_extract_string(args_json, "workspace_id", ws_id_str, sizeof ws_id_str);
-        if (!name[0] || !ws_id_str[0] || !app->config) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing name and/or workspace_id\"}}");
-            goto done;
-        }
-        lmux_id wid = (lmux_id)atol(ws_id_str);
-        bool ok = lmux_workspace_group_add(app->config, name, wid);
-        if (ok) model_save_config(app);
-        RESULT_SETF(
-            "{\"ok\":%s,\"result\":{}}", ok ? "true" : "false");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- workspace.group.remove --- */
-static int cmd_workspace_group_remove(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char name[128] = {0}, ws_id_str[64] = {0};
-        json_extract_string(args_json, "name", name, sizeof name);
-        json_extract_string(args_json, "workspace_id", ws_id_str, sizeof ws_id_str);
-        if (!name[0] || !ws_id_str[0] || !app->config) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing name and/or workspace_id\"}}");
-            goto done;
-        }
-        lmux_id wid = (lmux_id)atol(ws_id_str);
-        bool ok = lmux_workspace_group_remove(app->config, name, wid);
-        if (ok) model_save_config(app);
-        RESULT_SETF(
-            "{\"ok\":%s,\"result\":{}}", ok ? "true" : "false");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- agent.spawn --- */
-static int cmd_agent_spawn(lmux_cmd_ctx *c) {
+int cmd_agent_spawn(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0}, command[1024] = {0}, ws_id_str[64] = {0};
@@ -8548,7 +6670,7 @@ done:
 }
 
 /* --- agent.list --- */
-static int cmd_agent_list(lmux_cmd_ctx *c) {
+int cmd_agent_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF( "{\"ok\":true,\"result\":{\"agents\":[");
@@ -8572,7 +6694,7 @@ done:
 }
 
 /* --- agent.stop --- */
-static int cmd_agent_stop(lmux_cmd_ctx *c) {
+int cmd_agent_stop(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char id_str[64] = {0};
@@ -8610,7 +6732,7 @@ done:
 }
 
 /* --- agent.hibernate --- */
-static int cmd_agent_hibernate(lmux_cmd_ctx *c) {
+int cmd_agent_hibernate(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char id_str[64] = {0};
@@ -8637,7 +6759,7 @@ done:
 }
 
 /* --- agent.resume --- */
-static int cmd_agent_resume(lmux_cmd_ctx *c) {
+int cmd_agent_resume(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char id_str[64] = {0};
@@ -8664,7 +6786,7 @@ done:
 }
 
 /* --- agent.hibernation.status --- */
-static int cmd_agent_hibernation_status(lmux_cmd_ctx *c) {
+int cmd_agent_hibernation_status(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         size_t hibernated = 0, active = 0;
@@ -8686,7 +6808,7 @@ done:
 }
 
 /* --- pipe-pane (real implementation) --- */
-static int cmd_pipe_pane(lmux_cmd_ctx *c) {
+int cmd_pipe_pane(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char p_id[64] = {0}, command[1024] = {0};
@@ -8739,7 +6861,7 @@ done:
 }
 
 /* --- wait-for (real implementation with blocking barriers) --- */
-static int cmd_wait_for(lmux_cmd_ctx *c) {
+int cmd_wait_for(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[256] = {0}, action[64] = {0};
@@ -8847,7 +6969,7 @@ done:
 }
 
 /* --- reload-config (real implementation) --- */
-static int cmd_reload_config(lmux_cmd_ctx *c) {
+int cmd_reload_config(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         bool ok = false;
@@ -8868,7 +6990,7 @@ done:
 }
 
 /* --- capabilities (updated) --- */
-static int cmd_capabilities(lmux_cmd_ctx *c) {
+int cmd_capabilities(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -8926,7 +7048,7 @@ done:
 }
 
 /* --- list-commands --- Table-driven command registry (M1a). */
-static int cmd_list_commands(lmux_cmd_ctx *c) {
+int cmd_list_commands(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         size_t count = 0;
@@ -8953,7 +7075,7 @@ done:
 }
 
 /* --- browser commands --- */
-static int cmd_browser_open(lmux_cmd_ctx *c) {
+int cmd_browser_open(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char url[2048] = {0};
@@ -8975,7 +7097,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_browser_snapshot(lmux_cmd_ctx *c) {
+int cmd_browser_snapshot(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -8989,7 +7111,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_browser_click(lmux_cmd_ctx *c) {
+int cmd_browser_click(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char selector[512] = {0};
@@ -9010,7 +7132,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_browser_fill(lmux_cmd_ctx *c) {
+int cmd_browser_fill(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char selector[512] = {0}, value[2048] = {0};
@@ -9033,7 +7155,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_browser_evaluate(lmux_cmd_ctx *c) {
+int cmd_browser_evaluate(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char js[4096] = {0};
@@ -9060,7 +7182,7 @@ done:
      * request, so any same-UID socket client could make the daemon write to an
      * arbitrary location. Confine it to a cache root and reject anything that
      * escapes it. */
-static int cmd_browser_screenshot(lmux_cmd_ctx *c) {
+int cmd_browser_screenshot(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char req[1024] = {0};
@@ -9108,7 +7230,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_browser_list(lmux_cmd_ctx *c) {
+int cmd_browser_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -9123,7 +7245,7 @@ done:
 }
 
 /* --- clipboard.copy --- */
-static int cmd_clipboard_copy(lmux_cmd_ctx *c) {
+int cmd_clipboard_copy(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char text[2048] = {0};
@@ -9150,7 +7272,7 @@ done:
 }
 
 /* --- clipboard.paste --- */
-static int cmd_clipboard_paste(lmux_cmd_ctx *c) {
+int cmd_clipboard_paste(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (app->clipboard_count == 0) {
@@ -9192,7 +7314,7 @@ done:
 }
 
 /* --- clipboard.list --- */
-static int cmd_clipboard_list(lmux_cmd_ctx *c) {
+int cmd_clipboard_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -9215,7 +7337,7 @@ done:
 }
 
 /* --- clipboard.clear --- */
-static int cmd_clipboard_clear(lmux_cmd_ctx *c) {
+int cmd_clipboard_clear(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         app->clipboard_count = 0;
@@ -9232,7 +7354,7 @@ done:
 }
 
 /* --- template.list --- */
-static int cmd_template_list(lmux_cmd_ctx *c) {
+int cmd_template_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         /* Built-in templates */
@@ -9261,7 +7383,7 @@ done:
 }
 
 /* --- template.create --- */
-static int cmd_template_create(lmux_cmd_ctx *c) {
+int cmd_template_create(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0};
@@ -9341,7 +7463,7 @@ done:
 }
 
 /* --- template.save --- */
-static int cmd_template_save(lmux_cmd_ctx *c) {
+int cmd_template_save(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0};
@@ -9370,7 +7492,7 @@ done:
 }
 
 /* --- template.delete --- */
-static int cmd_template_delete(lmux_cmd_ctx *c) {
+int cmd_template_delete(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char name[64] = {0};
@@ -9420,7 +7542,7 @@ done:
 }
 
 /* --- profile.status --- */
-static int cmd_profile_status(lmux_cmd_ctx *c) {
+int cmd_profile_status(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         long elapsed = 0;
@@ -9444,7 +7566,7 @@ done:
 }
 
 /* --- profile.start --- */
-static int cmd_profile_start(lmux_cmd_ctx *c) {
+int cmd_profile_start(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char label[128] = {0};
@@ -9474,7 +7596,7 @@ done:
 }
 
 /* --- profile.stop --- */
-static int cmd_profile_stop(lmux_cmd_ctx *c) {
+int cmd_profile_stop(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->profile_active) {
@@ -9508,7 +7630,7 @@ done:
 }
 
 /* --- profile.list --- */
-static int cmd_profile_list(lmux_cmd_ctx *c) {
+int cmd_profile_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF(
@@ -9534,7 +7656,7 @@ done:
 }
 
 /* --- browser.import --- */
-static int cmd_browser_import(lmux_cmd_ctx *c) {
+int cmd_browser_import(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char source[64] = {0}, path[1024] = {0};
@@ -9681,134 +7803,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- window commands --- */
-static int cmd_window_create(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char title[256] = {0};
-        json_extract_string(args_json, "title", title, sizeof title);
-        lmux_window *w = lmux_window_create(app, title[0] ? title : NULL);
-        if (w) {
-            RESULT_SETF(
-                "{\"ok\":true,\"result\":{\"window_id\":%u,\"title\":\"%s\"}}",
-                w->id, lmux_json_esc(w->title));
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"create_failed\",\"message\":\"could not create window\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-static int cmd_window_list(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        RESULT_SETF( "{\"ok\":true,\"result\":{\"windows\":[");
-        for (size_t i = 0; i < app->windows.len; i++) {
-            lmux_window *w = app->windows.items[i];
-            if (i > 0) RESULT_APPENDF( ",");
-            RESULT_APPENDF(
-                "{\"id\":%u,\"title\":\"%s\",\"workspace_count\":%zu}",
-                w->id, lmux_json_esc(w->title), w->workspace_count);
-        }
-        RESULT_APPENDF( "]}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-static int cmd_window_close(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char w_id[64] = {0};
-        json_extract_string(args_json, "id", w_id, sizeof w_id);
-        if (!w_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id\"}}");
-            goto done;
-        }
-        lmux_id wid = (lmux_id)atol(w_id);
-        if (lmux_window_by_id(app, wid)) {
-            lmux_window_close(app, wid);
-            RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"window not found\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-static int cmd_window_focus(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char w_id[64] = {0};
-        json_extract_string(args_json, "id", w_id, sizeof w_id);
-        if (!w_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing id\"}}");
-            goto done;
-        }
-        lmux_id wid = (lmux_id)atol(w_id);
-        if (lmux_window_focus(app, wid)) {
-            RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"window not found\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-static int cmd_window_move_workspace(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char w_id[64] = {0}, ws_id[64] = {0};
-        json_extract_string(args_json, "window_id", w_id, sizeof w_id);
-        json_extract_string(args_json, "workspace_id", ws_id, sizeof ws_id);
-        if (!w_id[0] || !ws_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing window_id or workspace_id\"}}");
-            goto done;
-        }
-        lmux_id wid = (lmux_id)atol(w_id);
-        lmux_id wsid = (lmux_id)atol(ws_id);
-        if (lmux_window_move_workspace(app, wid, wsid)) {
-            RESULT_SETF( "{\"ok\":true,\"result\":{}}");
-        } else {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"move_failed\",\"message\":\"could not move workspace\"}}");
-        }
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- SSH session commands --- */
-static int cmd_ssh_session_create(lmux_cmd_ctx *c) {
+int cmd_ssh_session_create(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char host[256] = {0}, user[128] = {0}, key_path[512] = {0};
@@ -9839,7 +7835,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_ssh_session_list(lmux_cmd_ctx *c) {
+int cmd_ssh_session_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF( "{\"ok\":true,\"result\":{\"sessions\":[");
@@ -9860,7 +7856,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_ssh_session_kill(lmux_cmd_ctx *c) {
+int cmd_ssh_session_kill(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char s_id[64] = {0};
@@ -9886,7 +7882,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_ssh_session_save(lmux_cmd_ctx *c) {
+int cmd_ssh_session_save(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char path[512] = {0};
@@ -9912,7 +7908,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_ssh_session_restore(lmux_cmd_ctx *c) {
+int cmd_ssh_session_restore(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char path[512] = {0};
@@ -9939,7 +7935,7 @@ done:
 }
 
 /* --- Feed panel commands --- */
-static int cmd_feed_panel_create(lmux_cmd_ctx *c) {
+int cmd_feed_panel_create(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char title[256] = {0}, filter[256] = {0};
@@ -9964,7 +7960,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_feed_panel_list(lmux_cmd_ctx *c) {
+int cmd_feed_panel_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF( "{\"ok\":true,\"result\":{\"panels\":[");
@@ -9985,7 +7981,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_feed_panel_close(lmux_cmd_ctx *c) {
+int cmd_feed_panel_close(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char p_id[64] = {0};
@@ -10011,7 +8007,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_feed_entry_add(lmux_cmd_ctx *c) {
+int cmd_feed_entry_add(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char p_id[64] = {0}, event_type[64] = {0}, source[128] = {0}, text[2048] = {0};
@@ -10041,7 +8037,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_feed_entry_list(lmux_cmd_ctx *c) {
+int cmd_feed_entry_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char p_id[64] = {0};
@@ -10074,7 +8070,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_feed_panel_clear(lmux_cmd_ctx *c) {
+int cmd_feed_panel_clear(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char p_id[64] = {0};
@@ -10101,7 +8097,7 @@ done:
 }
 
 /* --- pane.copy_mode.enter --- */
-static int cmd_pane_copy_mode_enter(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_enter(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -10162,7 +8158,7 @@ done:
 }
 
 /* --- pane.copy_mode.exit --- */
-static int cmd_pane_copy_mode_exit(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_exit(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -10224,7 +8220,7 @@ done:
 }
 
 /* --- pane.copy_mode.move --- */
-static int cmd_pane_copy_mode_move(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_move(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char key[16] = {0};
@@ -10363,7 +8359,7 @@ done:
 }
 
 /* --- pane.copy_mode.select_start --- */
-static int cmd_pane_copy_mode_select_start(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_select_start(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -10424,7 +8420,7 @@ done:
 }
 
 /* --- pane.copy_mode.select_end --- */
-static int cmd_pane_copy_mode_select_end(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_select_end(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -10496,7 +8492,7 @@ done:
 }
 
 /* --- pane.copy_mode.yank --- */
-static int cmd_pane_copy_mode_yank(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_yank(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -10557,7 +8553,7 @@ done:
 }
 
 /* --- pane.copy_mode.paste --- */
-static int cmd_pane_copy_mode_paste(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_paste(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -10615,7 +8611,7 @@ done:
 }
 
 /* --- format --- */
-static int cmd_format(lmux_cmd_ctx *c) {
+int cmd_format(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char template[1024] = {0};
@@ -10673,7 +8669,7 @@ done:
 }
 
 /* --- pane.copy_mode.search_forward --- */
-static int cmd_pane_copy_mode_search_forward(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_search_forward(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char pattern[256] = {0};
@@ -10738,7 +8734,7 @@ done:
 }
 
 /* --- pane.copy_mode.search_backward --- */
-static int cmd_pane_copy_mode_search_backward(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_search_backward(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char pattern[256] = {0};
@@ -10801,7 +8797,7 @@ done:
 }
 
 /* --- pane.copy_mode.search_next --- */
-static int cmd_pane_copy_mode_search_next(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_search_next(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -10861,7 +8857,7 @@ done:
 }
 
 /* --- pane.copy_mode.search_prev --- */
-static int cmd_pane_copy_mode_search_prev(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_search_prev(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -10920,7 +8916,7 @@ done:
 }
 
 /* --- pane.copy_mode.goto_line --- */
-static int cmd_pane_copy_mode_goto_line(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_goto_line(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char line_str[32] = {0};
@@ -10979,7 +8975,7 @@ done:
 }
 
 /* --- pane.copy_mode.rectangle_toggle --- */
-static int cmd_pane_copy_mode_rectangle_toggle(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_rectangle_toggle(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -11033,7 +9029,7 @@ done:
 }
 
 /* --- pane.copy_mode.copy_pipe --- */
-static int cmd_pane_copy_mode_copy_pipe(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_copy_pipe(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char command[512] = {0};
@@ -11094,7 +9090,7 @@ done:
 }
 
 /* --- pane.copy_mode.select_space --- */
-static int cmd_pane_copy_mode_select_space(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_select_space(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -11155,7 +9151,7 @@ done:
 }
 
 /* --- pane.copy_mode.copy_selection --- */
-static int cmd_pane_copy_mode_copy_selection(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_copy_selection(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -11221,7 +9217,7 @@ done:
 }
 
 /* --- pane.copy_mode.copy_selection_and_cancel --- */
-static int cmd_pane_copy_mode_copy_selection_and_cancel(lmux_cmd_ctx *c) {
+int cmd_pane_copy_mode_copy_selection_and_cancel(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ws_id[64] = {0}, p_id[64] = {0};
@@ -11294,7 +9290,7 @@ done:
 }
 
 /* --- file_explorer.navigate --- */
-static int cmd_file_explorer_navigate(lmux_cmd_ctx *c) {
+int cmd_file_explorer_navigate(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11334,7 +9330,7 @@ done:
 }
 
 /* --- file_explorer.list --- */
-static int cmd_file_explorer_list(lmux_cmd_ctx *c) {
+int cmd_file_explorer_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11377,7 +9373,7 @@ done:
 }
 
 /* --- file_explorer.open --- */
-static int cmd_file_explorer_open(lmux_cmd_ctx *c) {
+int cmd_file_explorer_open(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         /* Open file explorer at a path, or current path if not specified */
@@ -11417,7 +9413,7 @@ done:
 }
 
 /* --- file_explorer.refresh --- */
-static int cmd_file_explorer_refresh(lmux_cmd_ctx *c) {
+int cmd_file_explorer_refresh(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11443,7 +9439,7 @@ done:
 }
 
 /* --- file_explorer.filter --- */
-static int cmd_file_explorer_filter(lmux_cmd_ctx *c) {
+int cmd_file_explorer_filter(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11468,7 +9464,7 @@ done:
 }
 
 /* --- file_explorer.sort --- */
-static int cmd_file_explorer_sort(lmux_cmd_ctx *c) {
+int cmd_file_explorer_sort(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11500,7 +9496,7 @@ done:
 }
 
 /* --- file_explorer.open_file --- */
-static int cmd_file_explorer_open_file(lmux_cmd_ctx *c) {
+int cmd_file_explorer_open_file(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11553,7 +9549,7 @@ done:
 }
 
 /* --- file_explorer.create_dir --- */
-static int cmd_file_explorer_create_dir(lmux_cmd_ctx *c) {
+int cmd_file_explorer_create_dir(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11606,7 +9602,7 @@ done:
 }
 
 /* --- file_explorer.delete --- */
-static int cmd_file_explorer_delete(lmux_cmd_ctx *c) {
+int cmd_file_explorer_delete(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11673,7 +9669,7 @@ done:
 }
 
 /* --- file_explorer.rename --- */
-static int cmd_file_explorer_rename(lmux_cmd_ctx *c) {
+int cmd_file_explorer_rename(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11747,7 +9743,7 @@ done:
 }
 
 /* --- file_explorer.search --- */
-static int cmd_file_explorer_search(lmux_cmd_ctx *c) {
+int cmd_file_explorer_search(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->file_explorer.active) {
@@ -11791,7 +9787,7 @@ done:
 }
 
 /* --- file_explorer.close --- */
-static int cmd_file_explorer_close(lmux_cmd_ctx *c) {
+int cmd_file_explorer_close(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         app->file_explorer.active = false;
@@ -11807,515 +9803,8 @@ done:
     return CMD_DONE;
 }
 
-/* --- surface.canvas.enable --- */
-static int cmd_surface_canvas_enable(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        /* Get surface ID from args, or use focused surface */
-        char s_id_str[64] = {0};
-        json_extract_string(args_json, "surface_id", s_id_str, sizeof s_id_str);
-        lmux_id surface_id = s_id_str[0] ? (lmux_id)atol(s_id_str) : 0;
-        lmux_surface *surf = NULL;
-        if (surface_id) {
-            /* Find surface by ID */
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->id == surface_id) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        } else {
-            /* Use focused surface */
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->focused) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        }
-        if (!surf) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        surf->canvas_mode = true;
-        /* Initialize canvas_pane_count to current pane count if not set */
-        if (surf->canvas_pane_count == 0) {
-            surf->canvas_pane_count = (int)surf->panes.len;
-            /* Default positions: grid layout */
-            for (int i = 0; i < surf->canvas_pane_count && i < 64; i++) {
-                int cols = 2;
-                int col = i % cols;
-                int row = i / cols;
-                surf->canvas_pane_x[i] = col * 480;
-                surf->canvas_pane_y[i] = row * 270;
-                surf->canvas_pane_w[i] = 480;
-                surf->canvas_pane_h[i] = 270;
-                surf->canvas_pane_z[i] = i;
-            }
-        }
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"canvas_mode\":true}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.canvas.disable --- */
-static int cmd_surface_canvas_disable(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id_str[64] = {0};
-        json_extract_string(args_json, "surface_id", s_id_str, sizeof s_id_str);
-        lmux_id surface_id = s_id_str[0] ? (lmux_id)atol(s_id_str) : 0;
-        lmux_surface *surf = NULL;
-        if (surface_id) {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->id == surface_id) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        } else {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->focused) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        }
-        if (!surf) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        surf->canvas_mode = false;
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"canvas_mode\":false}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.canvas.move_pane --- */
-static int cmd_surface_canvas_move_pane(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id_str[64] = {0};
-        char pane_idx_str[64] = {0};
-        char x_str[64] = {0};
-        char y_str[64] = {0};
-        json_extract_string(args_json, "surface_id", s_id_str, sizeof s_id_str);
-        json_extract_string(args_json, "pane_index", pane_idx_str, sizeof pane_idx_str);
-        json_extract_string(args_json, "x", x_str, sizeof x_str);
-        json_extract_string(args_json, "y", y_str, sizeof y_str);
-        lmux_id surface_id = s_id_str[0] ? (lmux_id)atol(s_id_str) : 0;
-        int pane_index = pane_idx_str[0] ? atoi(pane_idx_str) : -1;
-        int x = x_str[0] ? atoi(x_str) : 0;
-        int y = y_str[0] ? atoi(y_str) : 0;
-        lmux_surface *surf = NULL;
-        if (surface_id) {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->id == surface_id) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        } else {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->focused) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        }
-        if (!surf) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        if (!surf->canvas_mode) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"canvas mode not enabled\"}}");
-            goto done;
-        }
-        if (pane_index < 0 || pane_index >= 64 || pane_index >= surf->canvas_pane_count) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"invalid pane_index\"}}");
-            goto done;
-        }
-        surf->canvas_pane_x[pane_index] = x;
-        surf->canvas_pane_y[pane_index] = y;
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"pane_index\":%d,\"x\":%d,\"y\":%d}}",
-            pane_index, x, y);
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.canvas.resize_pane --- */
-static int cmd_surface_canvas_resize_pane(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id_str[64] = {0};
-        char pane_idx_str[64] = {0};
-        char w_str[64] = {0};
-        char h_str[64] = {0};
-        json_extract_string(args_json, "surface_id", s_id_str, sizeof s_id_str);
-        json_extract_string(args_json, "pane_index", pane_idx_str, sizeof pane_idx_str);
-        json_extract_string(args_json, "w", w_str, sizeof w_str);
-        json_extract_string(args_json, "h", h_str, sizeof h_str);
-        lmux_id surface_id = s_id_str[0] ? (lmux_id)atol(s_id_str) : 0;
-        int pane_index = pane_idx_str[0] ? atoi(pane_idx_str) : -1;
-        int w = w_str[0] ? atoi(w_str) : 0;
-        int h = h_str[0] ? atoi(h_str) : 0;
-        lmux_surface *surf = NULL;
-        if (surface_id) {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->id == surface_id) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        } else {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->focused) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        }
-        if (!surf) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        if (!surf->canvas_mode) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"canvas mode not enabled\"}}");
-            goto done;
-        }
-        if (pane_index < 0 || pane_index >= 64 || pane_index >= surf->canvas_pane_count) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"invalid pane_index\"}}");
-            goto done;
-        }
-        if (w < 1 || h < 1) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"w and h must be positive\"}}");
-            goto done;
-        }
-        surf->canvas_pane_w[pane_index] = w;
-        surf->canvas_pane_h[pane_index] = h;
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"pane_index\":%d,\"w\":%d,\"h\":%d}}",
-            pane_index, w, h);
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.canvas.set_z --- */
-static int cmd_surface_canvas_set_z(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id_str[64] = {0};
-        char pane_idx_str[64] = {0};
-        char z_str[64] = {0};
-        json_extract_string(args_json, "surface_id", s_id_str, sizeof s_id_str);
-        json_extract_string(args_json, "pane_index", pane_idx_str, sizeof pane_idx_str);
-        json_extract_string(args_json, "z", z_str, sizeof z_str);
-        lmux_id surface_id = s_id_str[0] ? (lmux_id)atol(s_id_str) : 0;
-        int pane_index = pane_idx_str[0] ? atoi(pane_idx_str) : -1;
-        int z = z_str[0] ? atoi(z_str) : 0;
-        lmux_surface *surf = NULL;
-        if (surface_id) {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->id == surface_id) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        } else {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->focused) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        }
-        if (!surf) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        if (!surf->canvas_mode) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"canvas mode not enabled\"}}");
-            goto done;
-        }
-        if (pane_index < 0 || pane_index >= 64 || pane_index >= surf->canvas_pane_count) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"invalid pane_index\"}}");
-            goto done;
-        }
-        surf->canvas_pane_z[pane_index] = z;
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"pane_index\":%d,\"z\":%d}}",
-            pane_index, z);
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.canvas.get_layout --- */
-static int cmd_surface_canvas_get_layout(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id_str[64] = {0};
-        json_extract_string(args_json, "surface_id", s_id_str, sizeof s_id_str);
-        lmux_id surface_id = s_id_str[0] ? (lmux_id)atol(s_id_str) : 0;
-        lmux_surface *surf = NULL;
-        if (surface_id) {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->id == surface_id) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        } else {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->focused) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        }
-        if (!surf) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        /* Build layout JSON */
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"canvas_mode\":%s,\"pane_count\":%d,\"panes\":[",
-            surf->canvas_mode ? "true" : "false",
-            surf->canvas_pane_count);
-        for (int i = 0; i < surf->canvas_pane_count && i < 64; i++) {
-            if (i > 0) RESULT_APPENDF( ",");
-            RESULT_APPENDF(
-                "{\"index\":%d,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"z\":%d}",
-                i,
-                surf->canvas_pane_x[i],
-                surf->canvas_pane_y[i],
-                surf->canvas_pane_w[i],
-                surf->canvas_pane_h[i],
-                surf->canvas_pane_z[i]);
-        }
-        RESULT_APPENDF( "]}}");
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
-/* --- surface.canvas.set_layout --- */
-static int cmd_surface_canvas_set_layout(lmux_cmd_ctx *c) {
-    CMD_BEGIN
-    {
-        char s_id_str[64] = {0};
-        json_extract_string(args_json, "surface_id", s_id_str, sizeof s_id_str);
-        lmux_id surface_id = s_id_str[0] ? (lmux_id)atol(s_id_str) : 0;
-        lmux_surface *surf = NULL;
-        if (surface_id) {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->id == surface_id) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        } else {
-            for (size_t wi = 0; wi < app->workspaces.len; wi++) {
-                lmux_workspace *ws = (lmux_workspace *)app->workspaces.items[wi];
-                for (size_t si = 0; si < ws->surfaces.len; si++) {
-                    lmux_surface *s = (lmux_surface *)ws->surfaces.items[si];
-                    if (s->focused) {
-                        surf = s;
-                        break;
-                    }
-                }
-                if (surf) break;
-            }
-        }
-        if (!surf) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"surface not found\"}}");
-            goto done;
-        }
-        /* Parse panes array from args */
-        const char *panes_arr = json_find_key(args_json, "panes");
-        if (!panes_arr) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing panes array\"}}");
-            goto done;
-        }
-        /* Find the opening bracket */
-        const char *p = strchr(panes_arr, '[');
-        if (!p) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"invalid panes array\"}}");
-            goto done;
-        }
-        p++;
-        int count = 0;
-        while (*p && count < 64) {
-            /* Skip whitespace */
-            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-            if (*p != '{') break;
-            /* Find matching brace */
-            const char *obj_start = p;
-            int depth = 1;
-            p++;
-            while (*p && depth > 0) {
-                if (*p == '{') depth++;
-                if (*p == '}') depth--;
-                p++;
-            }
-            /* Parse object */
-            char obj_buf[512];
-            size_t obj_len = (size_t)(p - obj_start);
-            if (obj_len >= sizeof obj_buf) obj_len = sizeof obj_buf - 1;
-            memcpy(obj_buf, obj_start, obj_len);
-            obj_buf[obj_len] = 0;
-            
-            char x_str[64] = {0}, y_str[64] = {0}, w_str[64] = {0}, h_str[64] = {0}, z_str[64] = {0};
-            json_extract_string(obj_buf, "x", x_str, sizeof x_str);
-            json_extract_string(obj_buf, "y", y_str, sizeof y_str);
-            json_extract_string(obj_buf, "w", w_str, sizeof w_str);
-            json_extract_string(obj_buf, "h", h_str, sizeof h_str);
-            json_extract_string(obj_buf, "z", z_str, sizeof z_str);
-            
-            int x = x_str[0] ? atoi(x_str) : 0;
-            int y = y_str[0] ? atoi(y_str) : 0;
-            int w = w_str[0] ? atoi(w_str) : 480;
-            int h = h_str[0] ? atoi(h_str) : 270;
-            int z = z_str[0] ? atoi(z_str) : count;
-            
-            surf->canvas_pane_x[count] = x;
-            surf->canvas_pane_y[count] = y;
-            surf->canvas_pane_w[count] = w;
-            surf->canvas_pane_h[count] = h;
-            surf->canvas_pane_z[count] = z;
-            count++;
-            
-            /* Skip comma between objects */
-            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-            if (*p == ',') p++;
-        }
-        surf->canvas_pane_count = count;
-        surf->canvas_mode = true;
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"pane_count\":%d}}", count);
-        goto done;
-    }
-    CMD_SAVE;
-    return CMD_FALLTHROUGH;
-done:
-    CMD_SAVE;
-    return CMD_DONE;
-}
-
 /* --- search.start --- */
-static int cmd_search_start(lmux_cmd_ctx *c) {
+int cmd_search_start(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char query[256] = {0};
@@ -12377,7 +9866,7 @@ done:
 }
 
 /* --- search.next --- */
-static int cmd_search_next(lmux_cmd_ctx *c) {
+int cmd_search_next(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->search_active) {
@@ -12402,7 +9891,7 @@ done:
 }
 
 /* --- search.prev --- */
-static int cmd_search_prev(lmux_cmd_ctx *c) {
+int cmd_search_prev(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (!app->search_active) {
@@ -12429,7 +9918,7 @@ done:
 }
 
 /* --- search.cancel --- */
-static int cmd_search_cancel(lmux_cmd_ctx *c) {
+int cmd_search_cancel(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         bool was_active = app->search_active;
@@ -12451,7 +9940,7 @@ done:
 }
 
 /* --- search.status --- */
-static int cmd_search_status(lmux_cmd_ctx *c) {
+int cmd_search_status(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         if (app->search_active) {
@@ -12483,7 +9972,7 @@ done:
  * having no handler, so every one returned unknown_command. The
  * subsystems all existed; only the dispatch was missing. */
 /* ssh.list — same payload as the already-working ssh.session.list */
-static int cmd_ssh_list(lmux_cmd_ctx *c) {
+int cmd_ssh_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF( "{\"ok\":true,\"result\":{\"sessions\":[");
@@ -12505,7 +9994,7 @@ done:
 }
 
 /* ssh.connect <host> [user] [key] — create a session and attach it */
-static int cmd_ssh_connect(lmux_cmd_ctx *c) {
+int cmd_ssh_connect(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char host[256] = {0}, user[128] = {0}, key[512] = {0}, pane_id[64] = {0};
@@ -12540,7 +10029,7 @@ done:
 }
 
 /* ssh.disconnect <session_id> */
-static int cmd_ssh_disconnect(lmux_cmd_ctx *c) {
+int cmd_ssh_disconnect(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char sid[64] = {0};
@@ -12566,7 +10055,7 @@ done:
 }
 
 /* hooks.add <event> <script> */
-static int cmd_hooks_add(lmux_cmd_ctx *c) {
+int cmd_hooks_add(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ev[64] = {0}, command[512] = {0};
@@ -12601,7 +10090,7 @@ done:
 }
 
 /* hooks.list */
-static int cmd_hooks_list(lmux_cmd_ctx *c) {
+int cmd_hooks_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_GROW;
@@ -12627,7 +10116,7 @@ done:
 }
 
 /* hooks.remove <event> */
-static int cmd_hooks_remove(lmux_cmd_ctx *c) {
+int cmd_hooks_remove(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ev[64] = {0};
@@ -12654,7 +10143,7 @@ done:
 }
 
 /* focus.history [count] — most recent focus changes, newest first */
-static int cmd_focus_history(lmux_cmd_ctx *c) {
+int cmd_focus_history(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char nbuf[32] = {0};
@@ -12690,7 +10179,7 @@ done:
 }
 
 /* naming.suggest [cwd] — see the naming helpers above. */
-static int cmd_naming_suggest(lmux_cmd_ctx *c) {
+int cmd_naming_suggest(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char cwd[1024] = {0};
@@ -12785,7 +10274,7 @@ done:
 
 /* notification.hook.list / notification.hook.remove — the singular
      * spellings advertised in --help; the plural forms dispatch above. */
-static int cmd_notification_hook_list(lmux_cmd_ctx *c) {
+int cmd_notification_hook_list(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         RESULT_SETF( "{\"ok\":true,\"result\":{\"hooks\":[");
@@ -12810,7 +10299,7 @@ done:
     return CMD_DONE;
 }
 
-static int cmd_notification_hook_remove(lmux_cmd_ctx *c) {
+int cmd_notification_hook_remove(lmux_cmd_ctx *c) {
     CMD_BEGIN
     {
         char ev[128] = {0};
@@ -12828,352 +10317,6 @@ static int cmd_notification_hook_remove(lmux_cmd_ctx *c) {
 done:
     CMD_SAVE;
     return CMD_DONE;
-}
-
-typedef struct { const char *name; int (*fn)(lmux_cmd_ctx *); } lmux_cmd_route;
-
-/* Sorted by name (byte order) for bsearch. One row per name; aliases share a handler. */
-static const lmux_cmd_route cmd_table[] = {
-    { "agent.hibernate", cmd_agent_hibernate },
-    { "agent.hibernation.status", cmd_agent_hibernation_status },
-    { "agent.list", cmd_agent_list },
-    { "agent.resume", cmd_agent_resume },
-    { "agent.spawn", cmd_agent_spawn },
-    { "agent.stop", cmd_agent_stop },
-    { "break-pane", cmd_break_pane },
-    { "break_pane", cmd_break_pane },
-    { "browser.click", cmd_browser_click },
-    { "browser.evaluate", cmd_browser_evaluate },
-    { "browser.fill", cmd_browser_fill },
-    { "browser.import", cmd_browser_import },
-    { "browser.list", cmd_browser_list },
-    { "browser.open", cmd_browser_open },
-    { "browser.screenshot", cmd_browser_screenshot },
-    { "browser.snapshot", cmd_browser_snapshot },
-    { "buffer.capture_pane", cmd_buffer_capture_pane },
-    { "buffer.count", cmd_buffer_count },
-    { "buffer.delete", cmd_buffer_delete },
-    { "buffer.get", cmd_buffer_get },
-    { "buffer.limit", cmd_buffer_limit },
-    { "buffer.list", cmd_buffer_list },
-    { "buffer.load", cmd_buffer_load },
-    { "buffer.save", cmd_buffer_save },
-    { "buffer.set", cmd_buffer_set },
-    { "capabilities", cmd_capabilities },
-    { "capture-pane", cmd_read_screen },
-    { "capture_pane", cmd_read_screen },
-    { "clear-history", cmd_clear_history },
-    { "clear_history", cmd_clear_history },
-    { "clipboard.clear", cmd_clipboard_clear },
-    { "clipboard.copy", cmd_clipboard_copy },
-    { "clipboard.list", cmd_clipboard_list },
-    { "clipboard.paste", cmd_clipboard_paste },
-    { "config.get", cmd_config_get },
-    { "config.set", cmd_config_set },
-    { "control.attach", cmd_control_attach },
-    { "display-message", cmd_display_message },
-    { "display_message", cmd_display_message },
-    { "events", cmd_events },
-    { "feed.entry.add", cmd_feed_entry_add },
-    { "feed.entry.list", cmd_feed_entry_list },
-    { "feed.panel.clear", cmd_feed_panel_clear },
-    { "feed.panel.close", cmd_feed_panel_close },
-    { "feed.panel.create", cmd_feed_panel_create },
-    { "feed.panel.list", cmd_feed_panel_list },
-    { "file_explorer.close", cmd_file_explorer_close },
-    { "file_explorer.create_dir", cmd_file_explorer_create_dir },
-    { "file_explorer.delete", cmd_file_explorer_delete },
-    { "file_explorer.filter", cmd_file_explorer_filter },
-    { "file_explorer.list", cmd_file_explorer_list },
-    { "file_explorer.navigate", cmd_file_explorer_navigate },
-    { "file_explorer.open", cmd_file_explorer_open },
-    { "file_explorer.open_file", cmd_file_explorer_open_file },
-    { "file_explorer.refresh", cmd_file_explorer_refresh },
-    { "file_explorer.rename", cmd_file_explorer_rename },
-    { "file_explorer.search", cmd_file_explorer_search },
-    { "file_explorer.sort", cmd_file_explorer_sort },
-    { "focus.history", cmd_focus_history },
-    { "focus_history", cmd_focus_history },
-    { "format", cmd_format },
-    { "health.live", cmd_health_live },
-    { "health.ready", cmd_health_ready },
-    { "help", cmd_help },
-    { "hooks.add", cmd_hooks_add },
-    { "hooks.list", cmd_hooks_list },
-    { "hooks.remove", cmd_hooks_remove },
-    { "hooks_add", cmd_hooks_add },
-    { "hooks_list", cmd_hooks_list },
-    { "hooks_remove", cmd_hooks_remove },
-    { "http.info", cmd_http_info },
-    { "join-pane", cmd_join_pane },
-    { "join_pane", cmd_join_pane },
-    { "kill-pane", cmd_pane_close },
-    { "kill_pane", cmd_pane_close },
-    { "last-pane", cmd_last_pane },
-    { "last-window", cmd_last_window },
-    { "last_pane", cmd_last_pane },
-    { "last_window", cmd_last_window },
-    { "list-commands", cmd_list_commands },
-    { "list_commands", cmd_list_commands },
-    { "logs", cmd_logs },
-    { "metrics", cmd_metrics },
-    { "move-surface", cmd_move_surface },
-    { "move_surface", cmd_move_surface },
-    { "naming.suggest", cmd_naming_suggest },
-    { "naming_suggest", cmd_naming_suggest },
-    { "next-window", cmd_next_window },
-    { "next_window", cmd_next_window },
-    { "notification.clear", cmd_notification_clear },
-    { "notification.create", cmd_notification_create },
-    { "notification.hook", cmd_notification_hooks_add },
-    { "notification.hook.list", cmd_notification_hook_list },
-    { "notification.hook.remove", cmd_notification_hook_remove },
-    { "notification.hooks.add", cmd_notification_hooks_add },
-    { "notification.hooks.list", cmd_notification_hooks_list },
-    { "notification.hooks.remove", cmd_notification_hooks_remove },
-    { "notification.list", cmd_notification_list },
-    { "notification.mark_read", cmd_notification_mark_read },
-    { "notification.ring", cmd_notification_ring_add },
-    { "notification.ring.add", cmd_notification_ring_add },
-    { "notification.ring.clear", cmd_notification_ring_clear },
-    { "notification.ring.list", cmd_notification_ring_list },
-    { "notification_hook_list", cmd_notification_hook_list },
-    { "notification_hook_remove", cmd_notification_hook_remove },
-    { "pane.close", cmd_pane_close },
-    { "pane.copy_mode.copy_pipe", cmd_pane_copy_mode_copy_pipe },
-    { "pane.copy_mode.copy_selection", cmd_pane_copy_mode_copy_selection },
-    { "pane.copy_mode.copy_selection_and_cancel", cmd_pane_copy_mode_copy_selection_and_cancel },
-    { "pane.copy_mode.enter", cmd_pane_copy_mode_enter },
-    { "pane.copy_mode.exit", cmd_pane_copy_mode_exit },
-    { "pane.copy_mode.goto_line", cmd_pane_copy_mode_goto_line },
-    { "pane.copy_mode.move", cmd_pane_copy_mode_move },
-    { "pane.copy_mode.paste", cmd_pane_copy_mode_paste },
-    { "pane.copy_mode.rectangle_toggle", cmd_pane_copy_mode_rectangle_toggle },
-    { "pane.copy_mode.search_backward", cmd_pane_copy_mode_search_backward },
-    { "pane.copy_mode.search_forward", cmd_pane_copy_mode_search_forward },
-    { "pane.copy_mode.search_next", cmd_pane_copy_mode_search_next },
-    { "pane.copy_mode.search_prev", cmd_pane_copy_mode_search_prev },
-    { "pane.copy_mode.select_end", cmd_pane_copy_mode_select_end },
-    { "pane.copy_mode.select_space", cmd_pane_copy_mode_select_space },
-    { "pane.copy_mode.select_start", cmd_pane_copy_mode_select_start },
-    { "pane.copy_mode.yank", cmd_pane_copy_mode_yank },
-    { "pane.focus", cmd_pane_focus },
-    { "pane.focus_dir", cmd_pane_focus_dir },
-    { "pane.get_remain_on_exit", cmd_pane_get_remain_on_exit },
-    { "pane.list", cmd_pane_list },
-    { "pane.resize", cmd_pane_resize },
-    { "pane.set_remain_on_exit", cmd_pane_set_remain_on_exit },
-    { "ping", cmd_ping },
-    { "pipe-pane", cmd_pipe_pane },
-    { "pipe_pane", cmd_pipe_pane },
-    { "previous-window", cmd_previous_window },
-    { "previous_window", cmd_previous_window },
-    { "profile.list", cmd_profile_list },
-    { "profile.start", cmd_profile_start },
-    { "profile.status", cmd_profile_status },
-    { "profile.stop", cmd_profile_stop },
-    { "read-screen", cmd_read_screen },
-    { "read_screen", cmd_read_screen },
-    { "refresh-client", cmd_refresh_client },
-    { "refresh_client", cmd_refresh_client },
-    { "reload-config", cmd_reload_config },
-    { "reload_config", cmd_reload_config },
-    { "reorder-surface", cmd_reorder_surface },
-    { "reorder_surface", cmd_reorder_surface },
-    { "respawn-pane", cmd_respawn_pane },
-    { "respawn_pane", cmd_respawn_pane },
-    { "search.cancel", cmd_search_cancel },
-    { "search.next", cmd_search_next },
-    { "search.prev", cmd_search_prev },
-    { "search.start", cmd_search_start },
-    { "search.status", cmd_search_status },
-    { "send-keys", cmd_surface_send_text },
-    { "send_keys", cmd_surface_send_text },
-    { "session.group.list", cmd_session_group_list },
-    { "session.restore", cmd_session_restore },
-    { "session.save", cmd_session_save },
-    { "snapshot.load", cmd_snapshot_load },
-    { "snapshot.save", cmd_snapshot_save },
-    { "ssh", cmd_ssh },
-    { "ssh.connect", cmd_ssh_connect },
-    { "ssh.disconnect", cmd_ssh_disconnect },
-    { "ssh.list", cmd_ssh_list },
-    { "ssh.session.create", cmd_ssh_session_create },
-    { "ssh.session.kill", cmd_ssh_session_kill },
-    { "ssh.session.list", cmd_ssh_session_list },
-    { "ssh.session.restore", cmd_ssh_session_restore },
-    { "ssh.session.save", cmd_ssh_session_save },
-    { "ssh_connect", cmd_ssh_connect },
-    { "ssh_disconnect", cmd_ssh_disconnect },
-    { "ssh_list", cmd_ssh_list },
-    { "surface.canvas.disable", cmd_surface_canvas_disable },
-    { "surface.canvas.enable", cmd_surface_canvas_enable },
-    { "surface.canvas.get_layout", cmd_surface_canvas_get_layout },
-    { "surface.canvas.move_pane", cmd_surface_canvas_move_pane },
-    { "surface.canvas.resize_pane", cmd_surface_canvas_resize_pane },
-    { "surface.canvas.set_layout", cmd_surface_canvas_set_layout },
-    { "surface.canvas.set_z", cmd_surface_canvas_set_z },
-    { "surface.close", cmd_surface_close },
-    { "surface.create", cmd_surface_create },
-    { "surface.focus", cmd_surface_focus },
-    { "surface.link", cmd_surface_link },
-    { "surface.list", cmd_surface_list },
-    { "surface.rename", cmd_surface_rename },
-    { "surface.send_key", cmd_surface_send_key },
-    { "surface.send_text", cmd_surface_send_text },
-    { "surface.set_sync_panes", cmd_surface_set_sync_panes },
-    { "surface.set_window_size", cmd_surface_set_window_size },
-    { "surface.split", cmd_surface_split },
-    { "surface.unlink", cmd_surface_unlink },
-    { "swap-pane", cmd_swap_pane },
-    { "swap_pane", cmd_swap_pane },
-    { "template.create", cmd_template_create },
-    { "template.delete", cmd_template_delete },
-    { "template.list", cmd_template_list },
-    { "template.save", cmd_template_save },
-    { "tree", cmd_tree },
-    { "wait-for", cmd_wait_for },
-    { "wait_for", cmd_wait_for },
-    { "window.close", cmd_window_close },
-    { "window.create", cmd_window_create },
-    { "window.focus", cmd_window_focus },
-    { "window.list", cmd_window_list },
-    { "window.move-workspace", cmd_window_move_workspace },
-    { "window.move_workspace", cmd_window_move_workspace },
-    { "workspace.close", cmd_workspace_close },
-    { "workspace.create", cmd_workspace_create },
-    { "workspace.current", cmd_workspace_current },
-    { "workspace.env", cmd_workspace_env },
-    { "workspace.group.add", cmd_workspace_group_add },
-    { "workspace.group.create", cmd_workspace_group_create },
-    { "workspace.group.list", cmd_workspace_group_list },
-    { "workspace.group.remove", cmd_workspace_group_remove },
-    { "workspace.list", cmd_workspace_list },
-    { "workspace.refresh", cmd_workspace_refresh },
-    { "workspace.rename", cmd_workspace_rename },
-    { "workspace.reorder", cmd_workspace_reorder },
-    { "workspace.select", cmd_workspace_select },
-    { "workspace_env", cmd_workspace_env },
-};
-
-static int cmd_route_cmp(const void *key, const void *elem) {
-    return strcmp((const char *)key, ((const lmux_cmd_route *)elem)->name);
-}
-
-static const lmux_cmd_route *cmd_lookup(const char *cmd) {
-    if (!cmd) return NULL;
-    return bsearch(cmd, cmd_table, sizeof cmd_table / sizeof cmd_table[0],
-                   sizeof cmd_table[0], cmd_route_cmp);
-}
-
-bool lmux_dispatch_has(const char *name) {
-    return cmd_lookup(name) != NULL;
-}
-
-size_t lmux_dispatch_names(const char **out, size_t cap) {
-    size_t n = sizeof cmd_table / sizeof cmd_table[0];
-    for (size_t i = 0; out && i < n && i < cap; i++) out[i] = cmd_table[i].name;
-    return n;
-}
-
-static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_json) {
-    size_t result_cap = 16384;
-    char *result = malloc(result_cap);
-    int written = 0;
-    if (!result) return strdup("{\"ok\":false,\"error\":{\"code\":\"oom\",\"message\":\"out of memory\"}}");
-
-    {
-        const char *gone = removed_command_message(cmd);
-        if (gone) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"removed\",\"message\":\"%s %s; see CHANGELOG.md\"}}",
-                JESC(cmd), gone);
-            goto done;
-        }
-    }
-
-    /* Table dispatch (see cmd_table). */
-    {
-        const lmux_cmd_route *route = cmd_lookup(cmd);
-        if (route) {
-            lmux_cmd_ctx ctx = { app, cmd, args_json, result, result_cap, written };
-            int rc = route->fn(&ctx);
-            result = ctx.result;
-            result_cap = ctx.result_cap;
-            written = ctx.written;
-            if (rc == CMD_OOM) return result;
-            if (rc == CMD_DONE) goto done;
-        }
-    }
-
-    /* --- unknown command --- */
-    RESULT_SETF(
-        "{\"ok\":false,\"error\":{\"code\":\"unknown_command\",\"message\":\"unknown command: %s\"}}",
-        lmux_json_esc(cmd));
-
-done:
-    /* Fire command-error hook on error responses */
-    if (result && strstr(result, "\"ok\":false") != NULL) {
-        char error_code[64] = {0}, error_msg[256] = {0};
-        if (extract_error_details(result, error_code, sizeof error_code,
-                                  error_msg, sizeof error_msg)) {
-            dispatch_fire_command_error(app, cmd, error_code, error_msg);
-        }
-    }
-    
-    /* ISS-0002: record every dispatched request in the log stream so
-     * `logs` and /api/logs serve real history. lmux_log_request
-     * previously had no callers, so the log file stayed empty. The
-     * `logs` query itself is excluded: logging it would append a line
-     * between the read and the response, so back-to-back identical
-     * queries would never agree. */
-    if (!cmd || strcmp(cmd, "logs") != 0) {
-        lmux_log_request(NULL, cmd ? cmd : "",
-            result && strstr(result, "\"ok\":true") != NULL, NULL);
-    }
-    return result;
-}
-
-static bool is_readonly_cmd(const char *cmd) {
-    /* Read-only commands: queries that don't mutate model state. */
-    static const char *ro[] = {
-        "ping", "version", "capabilities",
-        "health.live", "health.ready", "metrics",
-        "workspace.list", "workspace.current", "workspace.focused",
-        "workspace.count", "workspace.get_info",
-        "surface.list", "surface.focused", "surface.count",
-        "pane.list", "pane.focused", "pane.count", "pane.get_info",
-        "format",
-        "pane.copy_mode.enter", "pane.copy_mode.exit", "pane.copy_mode.move",
-        "pane.copy_mode.select_start", "pane.copy_mode.select_end",
-        "pane.copy_mode.yank", "pane.copy_mode.paste",
-        "pane.copy_mode.search_forward", "pane.copy_mode.search_backward",
-        "pane.copy_mode.search_next", "pane.copy_mode.search_prev",
-        "pane.copy_mode.goto_line", "pane.copy_mode.rectangle_toggle",
-        "pane.copy_mode.copy_pipe", "pane.copy_mode.select_space",
-        "pane.copy_mode.copy_selection", "pane.copy_mode.copy_selection_and_cancel",
-        "tree", "notification.list", "notification.count",
-        "notification.ring.list", "notification.hook.list",
-        "agent.list", "agent.get", "config.get",
-        "events",
-        "file_explorer.list", "file_explorer.search",
-        "surface.canvas.get_layout",
-        "search.status",
-        "focus.history",
-        "ssh.list", "hooks.list",
-        "naming.suggest",
-        "last_pane", "last_window", "next_window", "previous_window",
-        "workspace.group.list",
-        "clipboard.history",
-        "template.list",
-        "browser.list",
-        "feed.panel.list",
-        "profile.status",
-    };
-    for (size_t i = 0; i < sizeof ro / sizeof ro[0]; i++) {
-        if (strcmp(cmd, ro[i]) == 0) return true;
-    }
-    return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -13279,148 +10422,6 @@ bool canvas_layout_load(lmux_surface *surf, const char *path) {
         }
     }
     return true;
-}
-
-/* ------------------------------------------------------------------ */
-/* RFC 7807 Problem Details error response builder                      */
-/* ------------------------------------------------------------------ */
-/**
- * Build an RFC 7807-style JSON error response.
- * Returns a malloc'd string. Caller must free.
- *
- * Format: {"ok":false,"error":{"type":"...","title":"...","code":"...","detail":"...","trace_id":"..."}}
- */
-static char *make_error_response(const char *type, const char *title,
-                                  const char *code, const char *detail,
-                                  const char *trace_id) {
-    static const char fmt[] =
-        "{\"ok\":false,\"error\":{\"type\":\"%s\",\"title\":\"%s\",\"code\":\"%s\",\"detail\":\"%s\",\"trace_id\":\"%s\"}}";
-    const char *e_type  = lmux_json_esc(type ? type : "about:blank");
-    const char *e_title = lmux_json_esc(title ? title : "Error");
-    const char *e_code  = lmux_json_esc(code ? code : "unknown");
-    const char *e_det   = lmux_json_esc(detail ? detail : "");
-    const char *e_trace = lmux_json_esc(trace_id ? trace_id : "null");
-    /* Size the buffer to the escaped text, so a long detail cannot be cut
-     * off mid-JSON the way a fixed 1 KiB buffer could. */
-    int need = snprintf(NULL, 0, fmt, e_type, e_title, e_code, e_det, e_trace);
-    char *resp = need > 0 ? malloc((size_t)need + 1) : NULL;
-    if (!resp) return strdup("{\"ok\":false,\"error\":{\"code\":\"oom\",\"title\":\"Out of Memory\"}}");
-    snprintf(resp, (size_t)need + 1, fmt, e_type, e_title, e_code, e_det, e_trace);
-    return resp;
-}
-
-char *lmux_dispatch_json(lmux_app *app, const char *json_request) {
-    if (!app || !json_request) {
-        dispatch_fire_command_error(app, "", "invalid_request", "null request");
-        return make_error_response("urn:lmux:invalid-request", "Invalid Request",
-                                    "invalid_request", "null request", NULL);
-    }
-
-    /* Enforce maximum request size (64KB). */
-    size_t req_len = strlen(json_request);
-    if (req_len > 65536) {
-        dispatch_fire_command_error(app, "", "invalid_request", "request too large (max 64KB)");
-        return make_error_response("urn:lmux:invalid-request", "Invalid Request",
-                                    "invalid_request", "request too large (max 64KB)", NULL);
-    }
-
-    /* "cmd" and "args" are request-level fields: only the outermost object
-     * counts, so a nested {"args":{"cmd":...}} can never pick the command. */
-    char cmd[128] = {0};
-    {
-        const char *cv = json_find_toplevel_key(json_request, "cmd", NULL);
-        if (cv) lmux_json_decode_string(cv, cmd, sizeof cmd);
-    }
-
-    if (!cmd[0]) {
-        dispatch_fire_command_error(app, "", "invalid_request", "missing cmd field");
-        return make_error_response("urn:lmux:invalid-request", "Invalid Request",
-                                    "invalid_request", "missing cmd field", NULL);
-    }
-
-    /* Validate command name: alphanumeric, dots, underscores, hyphens only. */
-    for (const char *p = cmd; *p; p++) {
-        char c = *p;
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
-            dispatch_fire_command_error(app, cmd, "invalid_request", "invalid cmd characters");
-            return make_error_response("urn:lmux:invalid-request", "Invalid Request",
-                                        "invalid_request", "invalid cmd characters", NULL);
-        }
-    }
-
-    /* Extract args object (everything after "args":{) */
-    const char *args_start = json_find_toplevel_key(json_request, "args", NULL);
-    /* Dynamic args buffer: starts at 1KB, grows if needed (L5 fix) */
-    size_t args_cap = 1024;
-    char *args_buf = calloc(args_cap, 1);
-    if (!args_buf) {
-        dispatch_fire_command_error(app, cmd, "oom", "out of memory");
-        return make_error_response("urn:lmux:internal-error", "Internal Error",
-                                    "oom", "out of memory", NULL);
-    }
-    if (args_start) {
-        /* Find matching brace, skipping braces inside JSON strings.
-         * Enforce max nesting depth of 8 to prevent stack abuse. */
-        #define MAX_JSON_DEPTH 8
-        int depth = 0;
-        int in_string = 0;
-        size_t j = 0;
-        for (const char *p = args_start; *p && j < args_cap - 1; p++) {
-            if (j + 2 >= args_cap) {
-                /* Grow buffer (L5 fix) */
-                args_cap *= 2;
-                char *tmp = realloc(args_buf, args_cap);
-                if (!tmp) { free(args_buf); 
-                    dispatch_fire_command_error(app, cmd, "oom", "out of memory");
-                    return make_error_response("urn:lmux:internal-error", "Internal Error", "oom", "out of memory", NULL); }
-                args_buf = tmp;
-            }
-            if (in_string) {
-                args_buf[j++] = *p;
-                if (*p == '\\' && *(p + 1)) {
-                    /* skip escaped character */
-                    p++;
-                    if (*p && j < args_cap - 1) args_buf[j++] = *p;
-                } else if (*p == '"') {
-                    in_string = 0;
-                }
-            } else {
-                if (*p == '"') {
-                    in_string = 1;
-                } else if (*p == '{') {
-                    depth++;
-                    if (depth > MAX_JSON_DEPTH) {
-                        free(args_buf);
-                        dispatch_fire_command_error(app, cmd, "invalid_request", "JSON nesting too deep (max 8)");
-                        return make_error_response("urn:lmux:invalid-request", "Invalid Request",
-                                                    "invalid_request", "JSON nesting too deep (max 8)", NULL);
-                    }
-                } else if (*p == '}') {
-                    depth--;
-                    if (depth < 0) break;
-                }
-                args_buf[j++] = *p;
-                if (depth == 0) break;
-            }
-        }
-        args_buf[j] = 0;
-        #undef MAX_JSON_DEPTH
-    }
-
-    /* Use read-write lock: reads don't block concurrent reads (C1 fix). */
-    char *response;
-    if (is_readonly_cmd(cmd)) {
-        pthread_rwlock_rdlock(&app->rw_lock);
-        response = dispatch_command(app, cmd, args_buf);
-        pthread_rwlock_unlock(&app->rw_lock);
-    } else {
-        pthread_rwlock_wrlock(&app->rw_lock);
-        response = dispatch_command(app, cmd, args_buf);
-        pthread_rwlock_unlock(&app->rw_lock);
-    }
-    free(args_buf);
-    return response;
 }
 
 /* pane.attach {pane_id}: attach a view to a daemon pane. On success
@@ -13625,27 +10626,6 @@ bool lmux_snapshot_save(const lmux_app *app, const char *path) {
     }
     return true;
 }
-
-/* ------------------------------------------------------------------
- * Snapshot reader (#11)
- *
- * Bounded, string-aware recursive descent over the schema
- * lmux_snapshot_save() emits:
- *
- *   {"version":1,"workspaces":[
- *     {"id":1,"title":"..","cwd":"..","git_branch":"..","surfaces":[
- *       {"id":1,"title":"..","panes":[
- *         {"id":1,"kind":"terminal","command":".."}]}]}]}
- *
- * The previous implementation hunted for '{' with strstr and counted braces,
- * so a '}' inside any string value terminated the enclosing object early. A
- * workspace titled "evil}" made surface objects appear in the workspace list
- * while the load still reported success. Unknown keys are skipped, not
- * modelled. No fixed scratch buffer holds a slice of the document: every
- * string is decoded straight into a model-sized field.
- * ------------------------------------------------------------------ */
-
-typedef struct { const char *p; const char *end; } snap_rd;
 
 static void snap_ws(snap_rd *r) {
     while (r->p < r->end &&
@@ -14204,12 +11184,6 @@ void lmux_agent_update_status(lmux_app *app, pid_t pid, int status) {
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* Agent hibernation                                                   */
-/* ------------------------------------------------------------------ */
-
-#define HIBERNATE_AFTER_SECONDS 300  /* 5 minutes idle */
-
 bool lmux_agent_hibernate(lmux_app *app, lmux_id agent_id) {
     if (!app) return false;
     for (size_t i = 0; i < app->agents.len; i++) {
@@ -14350,4 +11324,3 @@ const char *lmux_app_get_log_file(const lmux_app *app) {
     if (!app || !app->config) return "";
     return app->config->log_file;
 }
-
