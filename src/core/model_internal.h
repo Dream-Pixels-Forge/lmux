@@ -537,15 +537,23 @@ typedef struct { const char *p; const char *end; } snap_rd;
 #define HIBERNATE_AFTER_SECONDS 300  /* 5 minutes idle */
 
 /* ---- Shared globals ---------------------------------------------- */
+extern const char *const HOOK_EVENT_NAMES[LMUX_HOOK__COUNT];
 
 /* ---- Functions shared between core files -------------------------- */
 bool vec_push(vec_t *v, void *item);
 void vec_remove(vec_t *v, size_t idx);
+lmux_wait_point_ext *wait_point_new(const char *name);
+void wait_point_free(lmux_wait_point_ext *wp);
+bool wait_point_register_waiter(lmux_wait_point_ext *wp, int slot);
+void wait_point_unregister_waiter(lmux_wait_point_ext *wp, int slot);
+int wait_point_wake_all(lmux_wait_point_ext *wp);
+int wait_point_wait(lmux_wait_point_ext *wp, int timeout_ms);
 void lmux_clipboard_set(const char *text, size_t len);
 size_t lmux_clipboard_get(char *out, size_t cap);
 int pane_spawn_pty(lmux_pane *p);
 void pane_kill_pty(lmux_pane *p);
 void lmux_wait_points_unregister_slot(lmux_app *app, int slot);
+lmux_buffer *buffer_find(lmux_app *app, const char *name);
 int lmux_buffer_set(lmux_app *app, const char *name, const char *data, size_t size);
 size_t lmux_buffer_get(lmux_app *app, const char *name, char *out, size_t cap);
 bool lmux_buffer_delete(lmux_app *app, const char *name);
@@ -568,6 +576,10 @@ void pane_osc133_feed(lmux_pane *p, const char *data, size_t n);
 void pane_scrollback_free(lmux_pane *p);
 void pane_pump_output(lmux_pane *p, size_t max);
 void pane_view_pump_input(lmux_pane *p);
+int hook_event_from_name(const char *name);
+lmux_hook_script *hook_add(lmux_app *app, int ev, const char *command);
+bool hook_remove(lmux_app *app, int ev);
+void hooks_free_all(lmux_app *app);
 void hook_dispatch_simple(lmux_app *app, const char *name, lmux_id target_id);
 int lmux_hook_add(lmux_app *app, const char *name, const char *command);
 int lmux_hook_add_scoped(lmux_app *app, const char *name, lmux_hook_scope scope,
