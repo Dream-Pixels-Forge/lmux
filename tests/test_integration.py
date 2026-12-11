@@ -7701,9 +7701,11 @@ class TestAgentState(unittest.TestCase):
 class TestAgentHooksEndToEnd(unittest.TestCase):
     """`lmux agent-hooks install`, then an agent firing those hooks in a pane.
 
-    tests/fake_agent.py stands in for each agent: it reads the hooks the
-    installer wrote and runs them as the real agent does (sh -c, JSON on
-    stdin). The daemon must see the session's states in order.
+    tests/fake_agent.py stands in for the hook-based agents: it reads the
+    hooks the installer wrote and runs them as the real agent does (sh -c,
+    JSON on stdin). tests/fake_plugin_agent.mjs loads the OpenCode plugin or
+    pi extension the installer wrote and drives it with their events. The
+    daemon must see the session's states in order.
     """
 
     EXPECTED = ["idle", "working", "blocked", "working", "idle", "done"]
@@ -7719,13 +7721,21 @@ class TestAgentHooksEndToEnd(unittest.TestCase):
         try:
             env = dict(os.environ, HOME=str(home))
             env.pop("CODEX_HOME", None)
+            env.pop("XDG_CONFIG_HOME", None)
             r = subprocess.run([str(_LMUX_BIN), "agent-hooks", "install", agent, "--yes"],
                                env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            fake = _REPO_ROOT / "tests" / "fake_agent.py"
             ws = int(self.c.workspace_create(_unique(f"hooks-{agent}"))["id"])
-            cmd = (f"env HOME={shlex.quote(str(home))} {shlex.quote(sys.executable)} "
-                   f"{shlex.quote(str(fake))} {agent} --pause 0.25")
+            if agent in ("opencode", "pi"):
+                plugin = {"opencode": home / ".config/opencode/plugins/lmux-agent-state.js",
+                          "pi": home / ".pi/agent/extensions/lmux-agent-state.js"}[agent]
+                fake = _REPO_ROOT / "tests" / "fake_plugin_agent.mjs"
+                cmd = (f"node {shlex.quote(str(fake))} {agent} "
+                       f"{shlex.quote(str(plugin))} --pause 0.25")
+            else:
+                fake = _REPO_ROOT / "tests" / "fake_agent.py"
+                cmd = (f"env HOME={shlex.quote(str(home))} {shlex.quote(sys.executable)} "
+                       f"{shlex.quote(str(fake))} {agent} --pause 0.25")
             pane = self.c.assert_ok("surface.split", {"workspace_id": str(ws), "direction": "v",
                                                       "command": cmd})["id"]
             done = tap.wait_for("agent.state",
@@ -7739,7 +7749,8 @@ class TestAgentHooksEndToEnd(unittest.TestCase):
             self.assertEqual(seq, self.EXPECTED, f"{agent}: {states}")
             final = self.c.assert_ok("agent.states", {"pane_id": str(pane)})["agents"][0]
             self.assertEqual(final["agent"], agent)
-            self.assertEqual(final["session_id"], "fake-session-1")
+            if agent != "pi":  # pi's events carry no session id
+                self.assertIn(final["session_id"], ("fake-session-1", "ses_fake1"))
         finally:
             tap.close()
             shutil.rmtree(home, ignore_errors=True)
@@ -7752,6 +7763,14 @@ class TestAgentHooksEndToEnd(unittest.TestCase):
 
     def test_gemini(self):
         self._run("gemini")
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the plugin")
+    def test_opencode_plugin(self):
+        self._run("opencode")
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the extension")
+    def test_pi_extension(self):
+        self._run("pi")
 
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never

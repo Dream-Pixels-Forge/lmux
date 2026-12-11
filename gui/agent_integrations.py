@@ -7,10 +7,13 @@ system. This module writes those hooks into each agent's own config:
     Claude Code  ~/.claude/settings.json      "hooks" (JSON, command hooks)
     Codex        ~/.codex/hooks.json          "hooks" (JSON, command hooks)
     Gemini CLI   ~/.gemini/settings.json      "hooks" (JSON, command hooks)
+    OpenCode     ~/.config/opencode/plugins/lmux-agent-state.js  (plugin)
+    pi           ~/.pi/agent/extensions/lmux-agent-state.js      (extension)
 
 Every change is shown as a diff first, the original file is backed up next
 to it, and the write is atomic. `uninstall` removes only lmux's own entries
-and leaves everything else in the file as it was.
+and leaves everything else in the file as it was; a plugin file is removed
+only if it carries lmux's marker line.
 
 The hook commands do nothing outside an lmux pane ($LMUX_PANE_ID unset), and
 they always exit 0 with no output, so they can never block or confuse the
@@ -154,6 +157,15 @@ class JsonHooksAgent:
             hooks.setdefault(event, []).extend(groups)
         return doc
 
+    def plan_install(self, lmux: str) -> "Plan":
+        return _json_plan_install(self, lmux)
+
+    def plan_uninstall(self) -> "Plan":
+        return _json_plan_uninstall(self)
+
+    def state(self) -> str:
+        return _json_state(self)
+
     def installed_events(self, doc: dict) -> set[str]:
         found = set()
         for event, groups in (doc.get("hooks") or {}).items():
@@ -164,6 +176,129 @@ class JsonHooksAgent:
         return found
 
 
+MARKER = "// lmux-managed:"
+
+# OpenCode plugin (Bun runs it; node:child_process works there too). Events
+# from OpenCode's schema: session.status {sessionID, status: {type: busy |
+# retry | idle}}, session.idle, permission.asked {sessionID, permission,
+# patterns}, permission.replied, session.error.
+OPENCODE_PLUGIN = """\
+// lmux-managed: written by `lmux agent-hooks install opencode`; removed by
+// `lmux agent-hooks uninstall opencode`. Reports OpenCode's state to lmux.
+import { execFile } from "node:child_process";
+
+const LMUX = __LMUX__;
+
+function report(state, reason, session) {
+  const args = ["agent", "report", state, "--agent", "opencode"];
+  if (reason) args.push("--reason", String(reason).slice(0, 250));
+  if (session) args.push("--session", String(session));
+  return new Promise((resolve) => execFile(LMUX, args, { timeout: 5000 }, () => resolve()));
+}
+
+export const LmuxAgentState = async () => {
+  if (!process.env.LMUX_PANE_ID) return {};
+  return {
+    event: async ({ event }) => {
+      const p = (event && event.properties) || {};
+      switch (event && event.type) {
+        case "session.status": {
+          const t = p.status && p.status.type;
+          if (t === "busy") return report("working", "", p.sessionID);
+          if (t === "retry") return report("working", p.status.message, p.sessionID);
+          if (t === "idle") return report("idle", "", p.sessionID);
+          return;
+        }
+        case "session.idle":
+          return report("idle", "", p.sessionID);
+        case "permission.asked":
+          return report("blocked", [p.permission, ...(p.patterns || [])].filter(Boolean).join(" "),
+                        p.sessionID);
+        case "permission.replied":
+          return report("working", "", p.sessionID);
+        case "session.error":
+          return report("failed", p.error && (p.error.message || p.error.name), p.sessionID);
+      }
+    },
+  };
+};
+"""
+
+# pi extension (loaded with jiti; plain JS is accepted). Events from pi's
+# extension docs: ui_prompt_* wrap a confirm/select/input waiting on the user,
+# agent_settled is the final idle after a run.
+PI_EXTENSION = """\
+// lmux-managed: written by `lmux agent-hooks install pi`; removed by
+// `lmux agent-hooks uninstall pi`. Reports pi's state to lmux.
+const LMUX = __LMUX__;
+
+export default function (pi) {
+  if (!process.env.LMUX_PANE_ID) return;
+  const report = async (state, reason) => {
+    const args = ["agent", "report", state, "--agent", "pi"];
+    if (reason) args.push("--reason", String(reason).slice(0, 250));
+    try {
+      await pi.exec(LMUX, args, { timeout: 5000 });
+    } catch {
+      // lmux being unreachable must never disturb pi.
+    }
+  };
+  pi.on("session_start", () => report("idle"));
+  pi.on("agent_start", () => report("working"));
+  pi.on("turn_start", () => report("working"));
+  pi.on("ui_prompt_start", (e) => report("blocked", (e && (e.title || e.kind)) || "waiting for input"));
+  pi.on("ui_prompt_end", () => report("working"));
+  pi.on("agent_settled", () => report("idle"));
+  pi.on("session_shutdown", () => report("done"));
+}
+"""
+
+
+@dataclass
+class PluginFileAgent:
+    """An agent extended by a code file lmux owns outright."""
+
+    key: str
+    title: str
+    path: Callable[[], Path]
+    binary: str
+    template: str
+    note: str = ""
+
+    def render(self, lmux: str) -> str:
+        return self.template.replace("__LMUX__", json.dumps(lmux))
+
+    def _current(self) -> str:
+        p = self.path()
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+    def _ours(self, text: str) -> bool:
+        return text.startswith(MARKER)
+
+    def plan_install(self, lmux: str) -> "Plan":
+        old = self._current()
+        if old and not self._ours(old):
+            raise ConfigError(f"{self.path()} exists and was not written by lmux; "
+                              "move it away first")
+        return Plan(self, self.path(), old, self.render(lmux))
+
+    def plan_uninstall(self) -> "Plan":
+        old = self._current()
+        if not old or not self._ours(old):
+            return Plan(self, self.path(), old, old)
+        return Plan(self, self.path(), old, None)
+
+    def state(self) -> str:
+        old = self._current()
+        if not old:
+            return "not installed"
+        return "installed" if self._ours(old) else "not installed (file is not lmux's)"
+
+
+def _config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or _home() / ".config")
+
+
 def _home() -> Path:
     return Path(os.environ.get("HOME") or Path.home())
 
@@ -172,7 +307,7 @@ def _codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or _home() / ".codex")
 
 
-AGENTS: dict[str, JsonHooksAgent] = {
+AGENTS: "dict[str, JsonHooksAgent | PluginFileAgent]" = {
     "claude": JsonHooksAgent(
         key="claude", title="Claude Code", binary="claude",
         path=lambda: _home() / ".claude" / "settings.json",
@@ -188,6 +323,14 @@ AGENTS: dict[str, JsonHooksAgent] = {
         path=lambda: _home() / ".gemini" / "settings.json",
         events=GEMINI_EVENTS, notification=GEMINI_NOTIFICATION_MATCHERS,
         timeout=5000),  # Gemini's timeout is in milliseconds
+    "opencode": PluginFileAgent(
+        key="opencode", title="OpenCode", binary="opencode",
+        path=lambda: _config_home() / "opencode" / "plugins" / "lmux-agent-state.js",
+        template=OPENCODE_PLUGIN),
+    "pi": PluginFileAgent(
+        key="pi", title="pi", binary="pi",
+        path=lambda: _home() / ".pi" / "agent" / "extensions" / "lmux-agent-state.js",
+        template=PI_EXTENSION),
 }
 
 
@@ -218,23 +361,29 @@ def _dump(doc: dict) -> str:
 def _diff(path: Path, old: str, new: str) -> str:
     return "".join(difflib.unified_diff(
         old.splitlines(keepends=True), new.splitlines(keepends=True),
-        fromfile=f"{path} (current)", tofile=f"{path} (with lmux)" if new else f"{path} (removed)"))
+        fromfile=f"{path} (current)" if old else "/dev/null",
+        tofile=f"{path} (with lmux)" if new else f"{path} (removed)"))
+
+
+def _backup(path: Path) -> Path | None:
+    """Copy `path` to <name>.lmux-backup-<time> next to it, if it exists."""
+    if not path.exists():
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = path.with_name(f"{path.name}.lmux-backup-{stamp}")
+    n = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.lmux-backup-{stamp}-{n}")
+        n += 1
+    shutil.copy2(path, backup)
+    return backup
 
 
 def _write(path: Path, old: str, new: str) -> Path | None:
     """Back up the current file, then replace it atomically. Returns the backup."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    backup = None
-    mode = 0o600
-    if path.exists():
-        mode = path.stat().st_mode & 0o777
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        backup = path.with_name(f"{path.name}.lmux-backup-{stamp}")
-        n = 1
-        while backup.exists():
-            backup = path.with_name(f"{path.name}.lmux-backup-{stamp}-{n}")
-            n += 1
-        shutil.copy2(path, backup)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    backup = _backup(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -249,20 +398,27 @@ def _write(path: Path, old: str, new: str) -> Path | None:
 
 @dataclass
 class Plan:
-    agent: JsonHooksAgent
+    agent: "JsonHooksAgent | PluginFileAgent"
     path: Path
     old: str
-    new: str
+    new: str | None          # None: delete the file
 
     @property
     def changed(self) -> bool:
         return self.old != self.new
 
     def diff(self) -> str:
-        return _diff(self.path, self.old, self.new)
+        return _diff(self.path, self.old, self.new or "")
+
+    def apply(self) -> Path | None:
+        if self.new is None:
+            backup = _backup(self.path)
+            self.path.unlink()
+            return backup
+        return _write(self.path, self.old, self.new)
 
 
-def plan_install(agent: JsonHooksAgent, lmux: str) -> Plan:
+def _json_plan_install(agent: JsonHooksAgent, lmux: str) -> Plan:
     path = agent.path()
     doc, text = _load(path)
     new_doc = agent.with_hooks(doc, lmux)
@@ -271,7 +427,7 @@ def plan_install(agent: JsonHooksAgent, lmux: str) -> Plan:
     return Plan(agent, path, text, new)
 
 
-def plan_uninstall(agent: JsonHooksAgent) -> Plan:
+def _json_plan_uninstall(agent: JsonHooksAgent) -> Plan:
     path = agent.path()
     doc, text = _load(path)
     new_doc = agent.strip(doc)
@@ -281,24 +437,29 @@ def plan_uninstall(agent: JsonHooksAgent) -> Plan:
     return Plan(agent, path, text, _dump(new_doc) or "{}\n")
 
 
-def status(agent: JsonHooksAgent) -> dict:
-    path = agent.path()
-    try:
-        doc, _ = _load(path)
-        found = agent.installed_events(doc)
-        error = None
-    except ConfigError as e:
-        found, error = set(), str(e)
+def _json_state(agent: JsonHooksAgent) -> str:
+    doc, _ = _load(agent.path())
+    found = agent.installed_events(doc)
     wanted = set(agent.events) | ({"Notification"} if agent.notification else set())
-    if error:
-        state = "error"
-    elif found >= wanted:
-        state = "installed"
-    elif found:
-        state = "partial"
-    else:
-        state = "not installed"
-    return {"agent": agent.key, "title": agent.title, "config": str(path),
+    if found >= wanted:
+        return "installed"
+    return "partial" if found else "not installed"
+
+
+def plan_install(agent, lmux: str) -> Plan:
+    return agent.plan_install(lmux)
+
+
+def plan_uninstall(agent) -> Plan:
+    return agent.plan_uninstall()
+
+
+def status(agent) -> dict:
+    try:
+        state, error = agent.state(), None
+    except ConfigError as e:
+        state, error = "error", str(e)
+    return {"agent": agent.key, "title": agent.title, "config": str(agent.path()),
             "state": state, "agent_on_path": shutil.which(agent.binary) is not None,
             "error": error}
 
@@ -367,8 +528,9 @@ def main(argv: list[str] | None = None) -> int:
             print("Nothing changed.")
             return 1
     for p in todo:
-        backup = _write(p.path, p.old, p.new)
-        print(f"{p.agent.title}: wrote {p.path}" + (f" (backup: {backup})" if backup else ""))
+        backup = p.apply()
+        verb = "removed" if p.new is None else "wrote"
+        print(f"{p.agent.title}: {verb} {p.path}" + (f" (backup: {backup})" if backup else ""))
         if args.action == "install" and p.agent.note:
             print(f"  {p.agent.note}")
     return 0
