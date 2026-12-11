@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- The HTTP log server is now opt-in and authenticated. It used to start
+  with every daemon on 127.0.0.1:8080 with no access control, so any local
+  user could read the daemon's logs, a web page could read them through
+  DNS rebinding, and it took the port most dev servers use. Start it with
+  `lmux daemon --http-port N` (or `LMUX_HTTP_PORT=N`). Each request needs
+  the per-start token from `lmux http.info`, as `Authorization: Bearer` or
+  `?token=`, and a loopback `Host` header. `lmux logs --follow` gets the
+  port and token over the Unix socket and says how to enable the server
+  when it is off.
 - Command replies now JSON-escape every user-supplied string. 112 values were
   inserted raw: titles, names, paths, hosts, hook commands, config values and
   error-message fragments. One `"` in any of them made the reply invalid
@@ -35,6 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- Long values are no longer cut short in replies and events. Escaped
+  strings went through sixteen 4 KiB per-thread slots, so a value whose
+  escaped form passed 4 KiB was truncated (a 2 KiB clipboard entry of
+  control characters is 12 KiB escaped). The slots now grow to fit and are
+  freed when their thread exits.
+- The CLI refuses a daemon socket served by another user. Without
+  `XDG_RUNTIME_DIR` its default is `/tmp/lmux.sock`, which another local
+  user could create first and then read our `send-keys` payloads. It checks
+  the server's SO_PEERCRED uid after connecting.
 - In the daemon, `pane-died` / `pane-exited` hooks now fire and pane exit
   codes are kept. The daemon's SIGCHLD handler reaped every child with
   `waitpid(-1)`, so the per-pane check found nothing to read. The handler now
@@ -87,6 +105,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used by the dispatcher, server and config loader.
 - `tests/test_json_fuzz.c`: regressions plus fuzzing of the JSON layer and
   dispatcher, asserting every response and event stays valid JSON.
+
+### Removed
+- Commands that reported success without doing anything. They now fail with
+  error code `removed` (one release), then become unknown commands:
+  - `weather.*` returned temperatures made up from a hash of the place name.
+  - `cloud.vms.*` kept "VMs" in an in-memory list and called them running.
+  - `team.*`: `team.dispatch` answered "dispatched" and sent nothing.
+  - `companion.*` (the daemon's phone-companion commands) answered "sent"
+    without contacting a device. The GUI pairing module `gui/companion.py`
+    is unchanged.
+  - `auth`, `auth.login`, `auth.logout`: a stub. The daemon's access control
+    is the socket's SO_PEERCRED check.
+- `calendar.*` and `email.*` moved out of the daemon into the optional
+  [lmux-feeds](extensions/feeds/README.md) extension. The daemon answers them
+  with `removed` and a pointer to the extension.
+
+### Added
+- `feed.entry.list` now returns the panel's `entries` (seq, event_type,
+  source, text, timestamp) as well as `count`.
+- `extensions/feeds/lmux_feeds.py`: calendar and email import and queries,
+  against daemon feed panels. `calendar upcoming --days` now filters by date;
+  the daemon version ignored it.
 
 ## [1.2.0] - 2026-10-13
 

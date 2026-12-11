@@ -49,9 +49,12 @@ announcement.
 
 lmux applies the following hardening practices:
 
-- **Socket ownership verification** — The daemon refuses connections to
-  sockets not owned by the current user, preventing impersonation.
-  (`gui/daemon_client.py`)
+- **Socket ownership verification** — Clients refuse a daemon socket run
+  by another user, so a socket squatted at the default path (for example
+  `/tmp/lmux.sock` when `XDG_RUNTIME_DIR` is unset) cannot impersonate
+  the daemon. The CLI checks the server's SO_PEERCRED uid after
+  connecting (`src/cli/main.c`); the GUI checks the socket's owner
+  (`gui/daemon_client.py`).
 
 - **GUI lock is not a security boundary (ISS-0015)** — The GUI login
   dialog (`gui/auth.py`) is a screen-lock nicety against casual
@@ -114,6 +117,15 @@ lmux applies the following hardening practices:
   and refuses when no prompt is wired (fail closed). Per-extension
   exception isolation in event fan-out is preserved. No sandbox: treat
   an approved extension as fully privileged.
+- **HTTP log server (opt-in, token, loopback Host)** — The log server
+  (`/api/logs`, `/api/logs/stream`) is off unless the daemon is started
+  with `--http-port N` or `LMUX_HTTP_PORT=N`. It binds 127.0.0.1 only.
+  Every request needs a random 256-bit token that changes on each start
+  and is handed out only over the owner-only Unix socket (`lmux
+  http.info`), so other local users who can reach 127.0.0.1 cannot read
+  the logs. Requests whose `Host` header is not `127.0.0.1`, `localhost`
+  or `[::1]` get 403, which blocks DNS-rebinding attacks from web pages.
+  (`src/core/http_server.c`)
 
 ## Scope
 

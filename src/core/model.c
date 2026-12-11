@@ -827,15 +827,6 @@ struct lmux_app {
     struct timespec profile_start;    /* profiling start time */
     struct { char label[128]; long elapsed_ms; } profile_results[32]; /* last 32 results */
     int         profile_result_count; /* number of stored results */
-    /* Cloud VMs */
-    struct { char id[64]; char name[64]; char provider[32]; char size[32]; char status[16]; } vms[32];
-    int         vm_count;
-    /* iOS Companions */
-    struct { char id[64]; char name[64]; char platform[16]; bool connected; time_t last_seen; } companions[16];
-    int         companion_count;
-    /* Agent Teams */
-    struct { char id[64]; char name[64]; struct { char name[64]; char role[32]; } members[8]; int member_count; } teams[16];
-    int         team_count;
     /* Session groups */
     vec_t       session_groups;         /* of lmux_session_group* */
     lmux_id     next_session_group_id;  /* auto-increment session group id */
@@ -4497,13 +4488,6 @@ const char *lmux_socket_path(const lmux_app *app) {
 /* ------------------------------------------------------------------ */
 
 
-/* Simple string hash for deterministic pseudo-random values */
-static unsigned hash_string(const char *s) {
-    unsigned h = 5381;
-    while (*s) h = h * 33 + (unsigned char)*s++;
-    return h;
-}
-
 /* Flatten a string to a single control-protocol line fragment: CR/LF/TAB
  * become spaces, other C0 controls are dropped, output is truncated.
  * Control notifications are line-delimited, so a raw newline in a title
@@ -4929,6 +4913,36 @@ static int result_appendf(char **res, size_t *cap, int *written, const char *fmt
 #define RESULT_APPENDF(...) result_appendf(&result, &result_cap, &written, __VA_ARGS__)
 #define RESULT_SETF(...)    (written = 0, result_appendf(&result, &result_cap, &written, __VA_ARGS__))
 
+/* Commands removed because they reported success without doing anything
+ * (simulated weather, in-memory "cloud VMs", a dispatch that dispatched
+ * nothing, push notifications that were never sent, an auth stub), and the
+ * calendar/email importers, which moved to the optional lmux-feeds
+ * extension (extensions/feeds/). They answer with code "removed" for one
+ * release so scripts fail loudly instead of hitting "unknown_command".
+ * Returns the message to send, or NULL if `cmd` was not removed. */
+static const char *removed_command_message(const char *cmd) {
+    static const struct { const char *prefix; bool exact; const char *msg; } gone[] = {
+        { "calendar.", false, "moved to the optional lmux-feeds extension (extensions/feeds/README.md)" },
+        { "email.",    false, "moved to the optional lmux-feeds extension (extensions/feeds/README.md)" },
+        { "weather.",  false, "removed: it returned simulated weather data" },
+        { "cloud.vms.", false, "removed: it created no real VMs" },
+        { "companion.", false, "removed: it never contacted a device" },
+        { "team.",     false, "removed: team.dispatch dispatched nothing" },
+        { "auth",        true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
+        { "auth_status", true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
+        { "auth.login",  true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
+        { "auth_login",  true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
+        { "auth.logout", true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
+        { "auth_logout", true, "removed: the daemon's access control is the socket's SO_PEERCRED check" },
+    };
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) {
+        if (gone[i].exact ? strcmp(cmd, gone[i].prefix) == 0
+                          : strncmp(cmd, gone[i].prefix, strlen(gone[i].prefix)) == 0)
+            return gone[i].msg;
+    }
+    return NULL;
+}
+
 static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_json) {
     size_t result_cap = 16384;
     char *result = malloc(result_cap);
@@ -4950,6 +4964,16 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
      * snprintf. (It used to share one buffer: two JESC() arguments in the
      * same call both printed whichever was evaluated last.) */
     #define JESC(in) lmux_json_esc(in)
+
+    {
+        const char *gone = removed_command_message(cmd);
+        if (gone) {
+            RESULT_SETF(
+                "{\"ok\":false,\"error\":{\"code\":\"removed\",\"message\":\"%s %s; see CHANGELOG.md\"}}",
+                JESC(cmd), gone);
+            goto done;
+        }
+    }
 
     /* --- workspace.create --- */
     if (strcmp(cmd, "workspace.create") == 0) {
@@ -7123,10 +7147,33 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
         json_extract_bool(args_json, "follow", &follow);
         if (follow) {
             RESULT_GROW;
-            RESULT_APPENDF(
-                ",\"sse_endpoint\":\"/api/logs/stream\"");
+            int http_port = lmux_http_server_port();
+            if (http_port > 0) {
+                RESULT_APPENDF(
+                    ",\"sse_endpoint\":\"/api/logs/stream\",\"http_port\":%d,\"http_token\":\"%s\"",
+                    http_port, lmux_http_server_token());
+            } else {
+                RESULT_APPENDF(
+                    ",\"follow_unavailable\":\"the HTTP log server is off; start the daemon with --http-port N or LMUX_HTTP_PORT=N\"");
+            }
         }
         RESULT_APPENDF( "}}");
+        goto done;
+    }
+
+    /* --- http.info --- Port and token of the optional HTTP log server.
+     * Only same-UID peers reach this socket, so this is how the owner (and
+     * nobody else) learns the token. */
+    if (strcmp(cmd, "http.info") == 0) {
+        int http_port = lmux_http_server_port();
+        if (http_port > 0) {
+            RESULT_SETF(
+                "{\"ok\":true,\"result\":{\"enabled\":true,\"port\":%d,\"token\":\"%s\","
+                "\"url\":\"http://127.0.0.1:%d/api/logs?token=%s\"}}",
+                http_port, lmux_http_server_token(), http_port, lmux_http_server_token());
+        } else {
+            RESULT_SETF("{\"ok\":true,\"result\":{\"enabled\":false}}");
+        }
         goto done;
     }
 
@@ -7389,24 +7436,6 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
         }
     }
 
-    /* --- auth --- */
-    if (strcmp(cmd, "auth") == 0 || strcmp(cmd, "auth_status") == 0) {
-        /* Auth status stub */
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"authenticated\":false,\"method\":\"none\"}}");
-        goto done;
-    }
-    if (strcmp(cmd, "auth.login") == 0 || strcmp(cmd, "auth_login") == 0) {
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"note\":\"auth.login acknowledged (UI-based login pending)\"}}");
-        goto done;
-    }
-    if (strcmp(cmd, "auth.logout") == 0 || strcmp(cmd, "auth_logout") == 0) {
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"note\":\"auth.logout acknowledged (UI-based logout pending)\"}}");
-        goto done;
-    }
-
     /* --- events --- */
     if (strcmp(cmd, "events") == 0) {
         char name_filter[128] = {0}, cat_filter[128] = {0};
@@ -7552,7 +7581,6 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
             "\"next-window\",\"previous-window\",\"ping\",\"help\","
             "\"reload-config\",\"workspace.env\","
             "\"pipe-pane\",\"tree\",\"ssh\",\"wait-for\","
-            "\"auth\",\"auth.login\",\"auth.logout\","
             "\"clear-history\",\"respawn-pane\",\"reorder-surface\","
             "\"swap-pane\",\"break-pane\",\"join-pane\""
             "]}}");
@@ -8116,7 +8144,6 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
             "\"next-window\",\"previous-window\",\"ping\",\"help\","
             "\"reload-config\",\"workspace.env\","
             "\"pipe-pane\",\"tree\",\"ssh\",\"wait-for\","
-            "\"auth\",\"auth.login\",\"auth.logout\","
             "\"clear-history\",\"respawn-pane\",\"reorder-surface\","
             "\"swap-pane\",\"break-pane\",\"join-pane\","
             "\"health.live\",\"health.ready\","
@@ -8132,15 +8159,9 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
             "\"feed.entry.add\",\"feed.entry.list\",\"feed.panel.clear\","
             "\"search.start\",\"search.next\",\"search.prev\","
             "\"search.cancel\",\"search.status\","
-            "\"calendar.import\",\"calendar.today\",\"calendar.upcoming\","
-            "\"email.import\",\"email.list\",\"email.search\","
-            "\"weather.get\",\"weather.set_location\",\"weather.refresh\","
             "\"clipboard.copy\",\"clipboard.paste\",\"clipboard.list\",\"clipboard.clear\","
             "\"template.list\",\"template.create\",\"template.save\",\"template.delete\","
-            "\"profile.status\",\"profile.start\",\"profile.stop\",\"profile.list\","
-            "\"cloud.vms.list\",\"cloud.vms.create\",\"cloud.vms.destroy\",\"cloud.vms.ssh\","
-            "\"companion.register\",\"companion.status\",\"companion.notify\",\"companion.unregister\","
-            "\"team.create\",\"team.add\",\"team.remove\",\"team.list\",\"team.dispatch\",\"team.delete\""
+            "\"profile.status\",\"profile.start\",\"profile.stop\",\"profile.list\""
             "]}}");
         goto done;
     }
@@ -8275,423 +8296,6 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
     if (strcmp(cmd, "browser.list") == 0) {
         RESULT_SETF(
             "{\"ok\":true,\"result\":{\"browsers\":[]}}");
-        goto done;
-    }
-
-    /* --- calendar.import --- */
-    if (strcmp(cmd, "calendar.import") == 0) {
-        char path[1024] = {0};
-        json_extract_string(args_json, "path", path, sizeof path);
-        if (!path[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing path\"}}");
-            goto done;
-        }
-
-        FILE *fp = fopen(path, "r");
-        if (!fp) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"file_error\",\"message\":\"cannot open file\"}}");
-            goto done;
-        }
-        fseek(fp, 0, SEEK_END);
-        long fsize = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        if (fsize <= 0 || fsize > 2 * 1024 * 1024) {
-            fclose(fp);
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"file_error\",\"message\":\"file too large or empty\"}}");
-            goto done;
-        }
-        char *fbuf = malloc(fsize + 1);
-        if (!fbuf) { fclose(fp); goto done; }
-        if (fread(fbuf, 1, fsize, fp) != (size_t)fsize) { free(fbuf); fclose(fp); goto done; }
-        fbuf[fsize] = '\0';
-        fclose(fp);
-
-        /* Create feed panel for calendar */
-        lmux_feed_panel *panel = lmux_feed_panel_create(app, "Calendar", "event");
-        if (!panel) { free(fbuf); goto done; }
-
-        int count = 0;
-        /* Parse VEVENT blocks */
-        const char *ev = fbuf;
-        while ((ev = strstr(ev, "BEGIN:VEVENT")) != NULL) {
-            ev += 12; /* skip "BEGIN:VEVENT" */
-            const char *ev_end = strstr(ev, "END:VEVENT");
-            if (!ev_end) break;
-
-            char summary[256] = {0}, dtstart[64] = {0}, dtend[64] = {0};
-            char description[1024] = {0};
-
-            /* Extract SUMMARY */
-            const char *s = strstr(ev, "SUMMARY:");
-            if (s && s < ev_end) {
-                s += 8;
-                while (*s == ' ') s++;
-                const char *se = strchr(s, '\n');
-                if (!se || se > ev_end) se = ev_end;
-                size_t len = (size_t)(se - s);
-                if (len >= sizeof summary) len = sizeof summary - 1;
-                snprintf(summary, len + 1, "%s", s);
-            }
-
-            /* Extract DTSTART */
-            s = strstr(ev, "DTSTART:");
-            if (s && s < ev_end) {
-                s += 8;
-                while (*s == ' ') s++;
-                const char *se = strchr(s, '\n');
-                if (!se || se > ev_end) se = ev_end;
-                size_t len = (size_t)(se - s);
-                if (len >= sizeof dtstart) len = sizeof dtstart - 1;
-                snprintf(dtstart, len + 1, "%s", s);
-            }
-
-            /* Extract DTEND */
-            s = strstr(ev, "DTEND:");
-            if (s && s < ev_end) {
-                s += 6;
-                while (*s == ' ') s++;
-                const char *se = strchr(s, '\n');
-                if (!se || se > ev_end) se = ev_end;
-                size_t len = (size_t)(se - s);
-                if (len >= sizeof dtend) len = sizeof dtend - 1;
-                snprintf(dtend, len + 1, "%s", s);
-            }
-
-            /* Extract DESCRIPTION */
-            s = strstr(ev, "DESCRIPTION:");
-            if (s && s < ev_end) {
-                s += 12;
-                while (*s == ' ') s++;
-                const char *se = strchr(s, '\n');
-                if (!se || se > ev_end) se = ev_end;
-                size_t len = (size_t)(se - s);
-                if (len >= sizeof description) len = sizeof description - 1;
-                snprintf(description, len + 1, "%s", s);
-            }
-
-            /* Format as feed entry text: [date] summary (time) */
-            char text[1600];
-            if (dtstart[0]) {
-                /* Parse YYYYMMDDTHHMMSS format for display */
-                int year = 0, month = 0, day = 0, hour = 0, min = 0;
-                if (sscanf(dtstart, "%4d%2d%2dT%2d%2d", &year, &month, &day, &hour, &min) >= 3) {
-                    snprintf(text, sizeof text, "[%04d-%02d-%02d %02d:%02d] %s",
-                        year, month, day, hour, min, summary[0] ? summary : "Untitled");
-                } else {
-                    snprintf(text, sizeof text, "[%s] %s", dtstart, summary[0] ? summary : "Untitled");
-                }
-            } else {
-                snprintf(text, sizeof text, "%s", summary[0] ? summary : "Untitled");
-            }
-
-            lmux_feed_entry_add(app, panel->id, "event", "calendar", text);
-            count++;
-            ev = ev_end + 10; /* skip "END:VEVENT" */
-        }
-
-        free(fbuf);
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"panel_id\":%u,\"count\":%d}}",
-            panel->id, count);
-        goto done;
-    }
-
-    /* --- calendar.today --- */
-    if (strcmp(cmd, "calendar.today") == 0) {
-        /* Return events from all calendar panels that match today's date */
-        char today_str[16] = {0};
-        struct tm *tm = gmtime(&(time_t){time(NULL)});
-        snprintf(today_str, sizeof today_str, "%04d-%02d-%02d",
-            tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
-
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"date\":\"%s\",\"events\":[", lmux_json_esc(today_str));
-        int count = 0;
-
-        for (size_t pi = 0; pi < app->feed_panels.len; pi++) {
-            lmux_feed_panel *panel = app->feed_panels.items[pi];
-            /* Only calendar panels */
-            if (strcmp(panel->filter, "event") != 0) continue;
-
-            for (size_t ei = 0; ei < app->feed_entries.len; ei++) {
-                lmux_feed_entry *entry = app->feed_entries.items[ei];
-                if (entry->panel_id != panel->id) continue;
-                if (strstr(entry->text, today_str)) {
-                    if (count > 0) RESULT_APPENDF( ",");
-                    RESULT_APPENDF(
-                        "{\"seq\":%lu,\"text\":\"%s\"}", (unsigned long)entry->seq, JESC(entry->text));
-                    count++;
-                }
-            }
-        }
-        RESULT_APPENDF( "],\"count\":%d}}", count);
-        goto done;
-    }
-
-    /* --- calendar.upcoming --- */
-    if (strcmp(cmd, "calendar.upcoming") == 0) {
-        int days = 7;
-        /* Extract days parameter */
-        const char *dp = strstr(args_json, "\"days\"");
-        if (dp) {
-            dp += 6;
-            while (*dp == ' ' || *dp == ':') dp++;
-            days = atoi(dp);
-            if (days <= 0) days = 7;
-            if (days > 365) days = 365;
-        }
-
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"days\":%d,\"events\":[", days);
-        int count = 0;
-
-        for (size_t pi = 0; pi < app->feed_panels.len; pi++) {
-            lmux_feed_panel *panel = app->feed_panels.items[pi];
-            if (strcmp(panel->filter, "event") != 0) continue;
-
-            for (size_t ei = 0; ei < app->feed_entries.len; ei++) {
-                lmux_feed_entry *entry = app->feed_entries.items[ei];
-                if (entry->panel_id != panel->id) continue;
-                if (count > 0) RESULT_APPENDF( ",");
-                RESULT_APPENDF(
-                    "{\"seq\":%lu,\"text\":\"%s\"}", (unsigned long)entry->seq, JESC(entry->text));
-                count++;
-                if (count >= 100) break; /* safety limit */
-            }
-        }
-        RESULT_APPENDF( "],\"count\":%d}}", count);
-        goto done;
-    }
-
-    /* --- email.import --- */
-    if (strcmp(cmd, "email.import") == 0) {
-        char path[1024] = {0};
-        json_extract_string(args_json, "path", path, sizeof path);
-        if (!path[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing path\"}}");
-            goto done;
-        }
-
-        FILE *fp = fopen(path, "r");
-        if (!fp) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"file_error\",\"message\":\"cannot open file\"}}");
-            goto done;
-        }
-        fseek(fp, 0, SEEK_END);
-        long fsize = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        if (fsize < 0 || fsize > 2 * 1024 * 1024) {
-            fclose(fp);
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"file_error\",\"message\":\"file too large or unreadable\"}}");
-            goto done;
-        }
-
-        /* Create feed panel for email */
-        lmux_feed_panel *panel = lmux_feed_panel_create(app, "Email", "message");
-        if (!panel) { fclose(fp); goto done; }
-
-        int count = 0;
-        if (fsize == 0) {
-            fclose(fp);
-            RESULT_SETF(
-                "{\"ok\":true,\"result\":{\"panel_id\":%u,\"count\":0}}",
-                panel->id);
-            goto done;
-        }
-
-        char *fbuf = malloc(fsize + 1);
-        if (!fbuf) { fclose(fp); goto done; }
-        size_t fgot = fread(fbuf, 1, (size_t)fsize, fp);
-        fbuf[fgot] = '\0';   /* short read: parse what we actually got */
-        fclose(fp);
-
-        /* Parse mbox: "From " line starts a message */
-        char *line = fbuf;
-        char from[256] = {0}, subject[256] = {0}, date[128] = {0};
-        bool in_headers = true;
-
-        while (line && *line) {
-            if (strncmp(line, "From ", 5) == 0) {
-                /* Save previous email if we had one */
-                if (from[0] || subject[0]) {
-                    char text[1600];
-                    snprintf(text, sizeof text, "[%s] From: %s — %s",
-                        date[0] ? date : "unknown",
-                        from[0] ? from : "unknown",
-                        subject[0] ? subject : "(no subject)");
-                    lmux_feed_entry_add(app, panel->id, "message", "email", text);
-                    count++;
-                    from[0] = '\0'; subject[0] = '\0'; date[0] = '\0';
-                }
-                /* Parse From line */
-                const char *sp = line + 5;
-                while (*sp == ' ') sp++;
-                const char *nl = strchr(sp, '\n');
-                size_t len = nl ? (size_t)(nl - sp) : strlen(sp);
-                if (len >= sizeof from) len = sizeof from - 1;
-                snprintf(from, len + 1, "%s", sp);
-                in_headers = true;
-            } else if (in_headers) {
-                if (strncmp(line, "Subject:", 8) == 0) {
-                    const char *sp = line + 8;
-                    while (*sp == ' ') sp++;
-                    const char *nl = strchr(sp, '\n');
-                    size_t len = nl ? (size_t)(nl - sp) : strlen(sp);
-                    if (len >= sizeof subject) len = sizeof subject - 1;
-                    snprintf(subject, len + 1, "%s", sp);
-                } else if (strncmp(line, "Date:", 5) == 0) {
-                    const char *sp = line + 5;
-                    while (*sp == ' ') sp++;
-                    const char *nl = strchr(sp, '\n');
-                    size_t len = nl ? (size_t)(nl - sp) : strlen(sp);
-                    if (len >= sizeof date) len = sizeof date - 1;
-                    snprintf(date, len + 1, "%s", sp);
-                } else if (*line == '\n') {
-                    in_headers = false; /* end of headers */
-                }
-            }
-            /* Advance to next line */
-            const char *nl = strchr(line, '\n');
-            line = nl ? (char *)nl + 1 : line + strlen(line);
-        }
-
-        /* Save last email */
-        if (from[0] || subject[0]) {
-            char text[1600];
-            snprintf(text, sizeof text, "[%s] From: %s — %s",
-                date[0] ? date : "unknown",
-                from[0] ? from : "unknown",
-                subject[0] ? subject : "(no subject)");
-            lmux_feed_entry_add(app, panel->id, "message", "email", text);
-            count++;
-        }
-
-        free(fbuf);
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"panel_id\":%u,\"count\":%d}}",
-            panel->id, count);
-        goto done;
-    }
-
-    /* --- email.list --- */
-    if (strcmp(cmd, "email.list") == 0) {
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"emails\":[");
-
-        int count = 0;
-        for (size_t pi = 0; pi < app->feed_panels.len; pi++) {
-            lmux_feed_panel *panel = app->feed_panels.items[pi];
-            if (strcmp(panel->filter, "message") != 0) continue;
-
-            for (size_t ei = 0; ei < app->feed_entries.len; ei++) {
-                lmux_feed_entry *entry = app->feed_entries.items[ei];
-                if (entry->panel_id != panel->id) continue;
-                if (count > 0) RESULT_APPENDF( ",");
-                RESULT_APPENDF(
-                    "{\"seq\":%lu,\"text\":\"%s\"}",
-                    (unsigned long)entry->seq, JESC(entry->text));
-                count++;
-            }
-        }
-        RESULT_APPENDF( "],\"count\":%d}}", count);
-        goto done;
-    }
-
-    /* --- email.search --- */
-    if (strcmp(cmd, "email.search") == 0) {
-        char query[256] = {0};
-        json_extract_string(args_json, "query", query, sizeof query);
-        if (!query[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing query\"}}");
-            goto done;
-        }
-
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"emails\":[");
-
-        int count = 0;
-        for (size_t pi = 0; pi < app->feed_panels.len; pi++) {
-            lmux_feed_panel *panel = app->feed_panels.items[pi];
-            if (strcmp(panel->filter, "message") != 0) continue;
-
-            for (size_t ei = 0; ei < app->feed_entries.len; ei++) {
-                lmux_feed_entry *entry = app->feed_entries.items[ei];
-                if (entry->panel_id != panel->id) continue;
-                if (strstr(entry->text, query)) {
-                    if (count > 0) RESULT_APPENDF( ",");
-                    RESULT_APPENDF(
-                        "{\"seq\":%lu,\"text\":\"%s\"}",
-                        (unsigned long)entry->seq, JESC(entry->text));
-                    count++;
-                }
-            }
-        }
-        RESULT_APPENDF( "],\"count\":%d}}", count);
-        goto done;
-    }
-
-    /* --- weather.get --- */
-    if (strcmp(cmd, "weather.get") == 0) {
-        char location[256] = {0};
-        json_extract_string(args_json, "location", location, sizeof location);
-        if (!location[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing location\"}}");
-            goto done;
-        }
-        /* Generate simulated weather data (no API call needed) */
-        int temp_c = 15 + (hash_string(location) % 25); /* 15-39°C */
-        const char *conditions[] = {"Sunny", "Cloudy", "Rainy", "Partly Cloudy", "Clear"};
-        const char *cond = conditions[hash_string(location) % 5];
-        int humidity = 40 + (hash_string(location) % 40);
-        int wind_kph = 5 + (hash_string(location) % 30);
-
-        /* Add to feed panel */
-        char panel_title[256];
-        snprintf(panel_title, sizeof panel_title, "Weather — %s", location);
-        lmux_feed_panel *panel = lmux_feed_panel_create(app, panel_title, "weather");
-        if (panel) {
-            char text[512];
-            snprintf(text, sizeof text, "[%s] %s %d°C, Humidity: %d%%, Wind: %dkm/h",
-                location, cond, temp_c, humidity, wind_kph);
-            lmux_feed_entry_add(app, panel->id, "weather", "weather", text);
-        }
-
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"location\":\"%s\",\"temperature\":%d,"
-            "\"condition\":\"%s\",\"humidity\":%d,\"wind_kph\":%d}}",
-            JESC(location), temp_c, lmux_json_esc(cond), humidity, wind_kph);
-        goto done;
-    }
-
-    /* --- weather.set_location --- */
-    if (strcmp(cmd, "weather.set_location") == 0) {
-        char location[256] = {0};
-        json_extract_string(args_json, "location", location, sizeof location);
-        if (!location[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing location\"}}");
-            goto done;
-        }
-        lmux_event_push(app, "weather.location_set", "weather", "\"location\":\"%s\"", lmux_json_esc(location));
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"location\":\"%s\"}}", JESC(location));
-        goto done;
-    }
-
-    /* --- weather.refresh --- */
-    if (strcmp(cmd, "weather.refresh") == 0) {
-        /* Refresh is a no-op for simulated weather */
-        lmux_event_push(app, "weather.refreshed", "weather", "");
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"status\":\"refreshed\"}}");
         goto done;
     }
 
@@ -9007,454 +8611,6 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
                 app->profile_results[idx].elapsed_ms);
         }
         RESULT_APPENDF( "],\"count\":%d}}", count);
-        goto done;
-    }
-
-    /* --- cloud.vms.list --- */
-    if (strcmp(cmd, "cloud.vms.list") == 0) {
-        char provider[32] = {0};
-        json_extract_string(args_json, "provider", provider, sizeof provider);
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"vms\":[");
-        int count = 0;
-        for (int i = 0; i < app->vm_count; i++) {
-            if (provider[0] && strcmp(provider, app->vms[i].provider) != 0) continue;
-            if (count > 0) RESULT_APPENDF( ",");
-            RESULT_APPENDF(
-                "{\"id\":\"%s\",\"name\":\"%s\",\"provider\":\"%s\",\"size\":\"%s\",\"status\":\"%s\"}",
-                lmux_json_esc(app->vms[i].id), lmux_json_esc(app->vms[i].name), lmux_json_esc(app->vms[i].provider),
-                lmux_json_esc(app->vms[i].size), lmux_json_esc(app->vms[i].status));
-            count++;
-        }
-        RESULT_APPENDF( "],\"count\":%d}}", count);
-        goto done;
-    }
-
-    /* --- cloud.vms.create --- */
-    if (strcmp(cmd, "cloud.vms.create") == 0) {
-        char name[64] = {0}, provider[32] = {0}, size[32] = {0};
-        json_extract_string(args_json, "name", name, sizeof name);
-        json_extract_string(args_json, "provider", provider, sizeof provider);
-        json_extract_string(args_json, "size", size, sizeof size);
-        if (!name[0] || !provider[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing name or provider\"}}");
-            goto done;
-        }
-        if (app->vm_count >= 32) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"limit_reached\",\"message\":\"too many VMs\"}}");
-            goto done;
-        }
-        /* Check for duplicate name */
-        for (int i = 0; i < app->vm_count; i++) {
-            if (strcmp(name, app->vms[i].name) == 0) {
-                RESULT_SETF(
-                    "{\"ok\":false,\"error\":{\"code\":\"already_exists\",\"message\":\"VM name already exists\"}}");
-                goto done;
-            }
-        }
-        int idx = app->vm_count;
-        snprintf(app->vms[idx].id, sizeof app->vms[idx].id, "vm-%d", idx + 1);
-        snprintf(app->vms[idx].name, sizeof app->vms[idx].name, "%s", name);
-        snprintf(app->vms[idx].provider, sizeof app->vms[idx].provider, "%s", provider);
-        snprintf(app->vms[idx].size, sizeof app->vms[idx].size, "%s", size[0] ? size : "e2-medium");
-        snprintf(app->vms[idx].status, sizeof app->vms[idx].status, "running");
-        app->vm_count++;
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"vm_id\":\"%s\",\"name\":\"%s\",\"provider\":\"%s\",\"status\":\"running\"}}",
-            lmux_json_esc(app->vms[idx].id), JESC(name), JESC(provider));
-        goto done;
-    }
-
-    /* --- cloud.vms.destroy --- */
-    if (strcmp(cmd, "cloud.vms.destroy") == 0) {
-        char vm_id[64] = {0};
-        json_extract_string(args_json, "vm_id", vm_id, sizeof vm_id);
-        if (!vm_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing vm_id\"}}");
-            goto done;
-        }
-        bool found = false;
-        for (int i = 0; i < app->vm_count; i++) {
-            if (strcmp(vm_id, app->vms[i].id) == 0) {
-                /* Shift remaining VMs */
-                for (int j = i; j < app->vm_count - 1; j++) {
-                    memcpy(&app->vms[j], &app->vms[j + 1], sizeof app->vms[0]);
-                }
-                app->vm_count--;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"VM not found\"}}");
-            goto done;
-        }
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-
-    /* --- cloud.vms.ssh --- */
-    if (strcmp(cmd, "cloud.vms.ssh") == 0) {
-        char vm_id[64] = {0};
-        json_extract_string(args_json, "vm_id", vm_id, sizeof vm_id);
-        if (!vm_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing vm_id\"}}");
-            goto done;
-        }
-        bool found = false;
-        for (int i = 0; i < app->vm_count; i++) {
-            if (strcmp(vm_id, app->vms[i].id) == 0) {
-                found = true;
-                /* Create a pane for SSH connection */
-                if (app->workspaces.len == 0) {
-                    RESULT_SETF(
-                        "{\"ok\":false,\"error\":{\"code\":\"no_workspace\",\"message\":\"no active workspace\"}}");
-                    goto done;
-                }
-                lmux_workspace *ws = app->ws_current;
-                if (!ws) {
-                    RESULT_SETF(
-                        "{\"ok\":false,\"error\":{\"code\":\"no_workspace\",\"message\":\"no active workspace\"}}");
-                    goto done;
-                }
-                lmux_surface *surf = lmux_surface_focused(ws);
-                if (!surf) {
-                    RESULT_SETF(
-                        "{\"ok\":false,\"error\":{\"code\":\"no_surface\",\"message\":\"no active surface\"}}");
-                    goto done;
-                }
-                lmux_pane *pane = pane_new(ws, surf, "terminal");
-                vec_push(&surf->panes, pane);
-                RESULT_SETF(
-                    "{\"ok\":true,\"result\":{\"pane_id\":%u,\"vm_id\":\"%s\",\"host\":\"%s\"}}",
-                    pane->id, lmux_json_esc(vm_id), lmux_json_esc(app->vms[i].name));
-                goto done;
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"VM not found\"}}");
-            goto done;
-        }
-        goto done;
-    }
-
-    /* --- companion.register --- */
-    if (strcmp(cmd, "companion.register") == 0) {
-        char device_id[64] = {0}, device_name[64] = {0}, platform[16] = {0};
-        json_extract_string(args_json, "device_id", device_id, sizeof device_id);
-        json_extract_string(args_json, "device_name", device_name, sizeof device_name);
-        json_extract_string(args_json, "platform", platform, sizeof platform);
-        if (!device_id[0] || !device_name[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing device_id or device_name\"}}");
-            goto done;
-        }
-        if (app->companion_count >= 16) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"limit_reached\",\"message\":\"too many companions\"}}");
-            goto done;
-        }
-        /* Check for duplicate */
-        for (int i = 0; i < app->companion_count; i++) {
-            if (strcmp(device_id, app->companions[i].id) == 0) {
-                /* Update existing */
-                snprintf(app->companions[i].name, sizeof app->companions[i].name, "%s", device_name);
-                snprintf(app->companions[i].platform, sizeof app->companions[i].platform, "%s", platform[0] ? platform : "ios");
-                app->companions[i].connected = true;
-                clock_gettime(CLOCK_MONOTONIC, (struct timespec *)&app->companions[i].last_seen);
-                RESULT_SETF(
-                    "{\"ok\":true,\"result\":{\"companion_id\":\"%s\",\"status\":\"updated\"}}", lmux_json_esc(device_id));
-                goto done;
-            }
-        }
-        int idx = app->companion_count;
-        snprintf(app->companions[idx].id, sizeof app->companions[idx].id, "%s", device_id);
-        snprintf(app->companions[idx].name, sizeof app->companions[idx].name, "%s", device_name);
-        snprintf(app->companions[idx].platform, sizeof app->companions[idx].platform, "%s", platform[0] ? platform : "ios");
-        app->companions[idx].connected = true;
-        clock_gettime(CLOCK_MONOTONIC, (struct timespec *)&app->companions[idx].last_seen);
-        app->companion_count++;
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"companion_id\":\"%s\",\"status\":\"registered\"}}", lmux_json_esc(device_id));
-        goto done;
-    }
-
-    /* --- companion.status --- */
-    if (strcmp(cmd, "companion.status") == 0) {
-        char companion_id[64] = {0};
-        json_extract_string(args_json, "companion_id", companion_id, sizeof companion_id);
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"companions\":[");
-        int count = 0;
-        for (int i = 0; i < app->companion_count; i++) {
-            if (companion_id[0] && strcmp(companion_id, app->companions[i].id) != 0) continue;
-            if (count > 0) RESULT_APPENDF( ",");
-            RESULT_APPENDF(
-                "{\"id\":\"%s\",\"name\":\"%s\",\"platform\":\"%s\",\"connected\":%s}",
-                lmux_json_esc(app->companions[i].id), lmux_json_esc(app->companions[i].name), lmux_json_esc(app->companions[i].platform),
-                app->companions[i].connected ? "true" : "false");
-            count++;
-        }
-        RESULT_APPENDF( "],\"count\":%d}}", count);
-        goto done;
-    }
-
-    /* --- companion.notify --- */
-    if (strcmp(cmd, "companion.notify") == 0) {
-        char companion_id[64] = {0}, title[256] = {0}, message[1024] = {0};
-        json_extract_string(args_json, "companion_id", companion_id, sizeof companion_id);
-        json_extract_string(args_json, "title", title, sizeof title);
-        json_extract_string(args_json, "message", message, sizeof message);
-        if (!companion_id[0] || !title[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing companion_id or title\"}}");
-            goto done;
-        }
-        bool found = false;
-        for (int i = 0; i < app->companion_count; i++) {
-            if (strcmp(companion_id, app->companions[i].id) == 0) {
-                found = true;
-                /* In production, this would send push notification */
-                RESULT_SETF(
-                    "{\"ok\":true,\"result\":{\"companion_id\":\"%s\",\"title\":\"%s\",\"status\":\"sent\"}}",
-                    lmux_json_esc(companion_id), JESC(title));
-                goto done;
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"companion not found\"}}");
-            goto done;
-        }
-        goto done;
-    }
-
-    /* --- companion.unregister --- */
-    if (strcmp(cmd, "companion.unregister") == 0) {
-        char companion_id[64] = {0};
-        json_extract_string(args_json, "companion_id", companion_id, sizeof companion_id);
-        if (!companion_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing companion_id\"}}");
-            goto done;
-        }
-        bool found = false;
-        for (int i = 0; i < app->companion_count; i++) {
-            if (strcmp(companion_id, app->companions[i].id) == 0) {
-                for (int j = i; j < app->companion_count - 1; j++) {
-                    memcpy(&app->companions[j], &app->companions[j + 1], sizeof app->companions[0]);
-                }
-                app->companion_count--;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"companion not found\"}}");
-            goto done;
-        }
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-
-    /* --- team.create --- */
-    if (strcmp(cmd, "team.create") == 0) {
-        char name[64] = {0};
-        json_extract_string(args_json, "name", name, sizeof name);
-        if (!name[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing name\"}}");
-            goto done;
-        }
-        if (app->team_count >= 16) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"limit_reached\",\"message\":\"too many teams\"}}");
-            goto done;
-        }
-        int idx = app->team_count;
-        snprintf(app->teams[idx].id, sizeof app->teams[idx].id, "team-%d", idx + 1);
-        snprintf(app->teams[idx].name, sizeof app->teams[idx].name, "%s", name);
-        app->teams[idx].member_count = 0;
-        app->team_count++;
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"team_id\":\"%s\",\"name\":\"%s\"}}",
-            lmux_json_esc(app->teams[idx].id), JESC(name));
-        goto done;
-    }
-
-    /* --- team.add --- */
-    if (strcmp(cmd, "team.add") == 0) {
-        char team_id[64] = {0}, agent_name[64] = {0}, role[32] = {0};
-        json_extract_string(args_json, "team_id", team_id, sizeof team_id);
-        json_extract_string(args_json, "agent_name", agent_name, sizeof agent_name);
-        json_extract_string(args_json, "role", role, sizeof role);
-        if (!team_id[0] || !agent_name[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing team_id or agent_name\"}}");
-            goto done;
-        }
-        bool found = false;
-        for (int i = 0; i < app->team_count; i++) {
-            if (strcmp(team_id, app->teams[i].id) == 0) {
-                if (app->teams[i].member_count >= 8) {
-                    RESULT_SETF(
-                        "{\"ok\":false,\"error\":{\"code\":\"limit_reached\",\"message\":\"team is full\"}}");
-                    goto done;
-                }
-                int midx = app->teams[i].member_count;
-                snprintf(app->teams[i].members[midx].name, sizeof app->teams[i].members[midx].name, "%s", agent_name);
-                snprintf(app->teams[i].members[midx].role, sizeof app->teams[i].members[midx].role, "%s", role[0] ? role : "member");
-                app->teams[i].member_count++;
-                found = true;
-                RESULT_SETF(
-                    "{\"ok\":true,\"result\":{\"team_id\":\"%s\",\"agent_name\":\"%s\",\"role\":\"%s\"}}",
-                    lmux_json_esc(team_id), JESC(agent_name), JESC(role[0] ? role : "member"));
-                goto done;
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"team not found\"}}");
-            goto done;
-        }
-        goto done;
-    }
-
-    /* --- team.remove --- */
-    if (strcmp(cmd, "team.remove") == 0) {
-        char team_id[64] = {0}, agent_name[64] = {0};
-        json_extract_string(args_json, "team_id", team_id, sizeof team_id);
-        json_extract_string(args_json, "agent_name", agent_name, sizeof agent_name);
-        if (!team_id[0] || !agent_name[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing team_id or agent_name\"}}");
-            goto done;
-        }
-        bool found = false;
-        for (int i = 0; i < app->team_count; i++) {
-            if (strcmp(team_id, app->teams[i].id) == 0) {
-                for (int j = 0; j < app->teams[i].member_count; j++) {
-                    if (strcmp(agent_name, app->teams[i].members[j].name) == 0) {
-                        for (int k = j; k < app->teams[i].member_count - 1; k++) {
-                            memcpy(&app->teams[i].members[k], &app->teams[i].members[k + 1],
-                                sizeof app->teams[i].members[0]);
-                        }
-                        app->teams[i].member_count--;
-                        found = true;
-                        break;
-                    }
-                }
-                break;
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"team or agent not found\"}}");
-            goto done;
-        }
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{}}");
-        goto done;
-    }
-
-    /* --- team.list --- */
-    if (strcmp(cmd, "team.list") == 0) {
-        char team_id[64] = {0};
-        json_extract_string(args_json, "team_id", team_id, sizeof team_id);
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"teams\":[");
-        int count = 0;
-        for (int i = 0; i < app->team_count; i++) {
-            if (team_id[0] && strcmp(team_id, app->teams[i].id) != 0) continue;
-            if (count > 0) RESULT_APPENDF( ",");
-            RESULT_APPENDF(
-                "{\"id\":\"%s\",\"name\":\"%s\",\"member_count\":%d",
-                lmux_json_esc(app->teams[i].id), lmux_json_esc(app->teams[i].name), app->teams[i].member_count);
-            /* Include members if listing specific team */
-            if (team_id[0]) {
-                RESULT_APPENDF( ",\"members\":[");
-                for (int j = 0; j < app->teams[i].member_count; j++) {
-                    if (j > 0) RESULT_APPENDF( ",");
-                    RESULT_APPENDF(
-                        "{\"name\":\"%s\",\"role\":\"%s\"}",
-                        lmux_json_esc(app->teams[i].members[j].name), lmux_json_esc(app->teams[i].members[j].role));
-                }
-                RESULT_APPENDF( "]");
-            }
-            RESULT_APPENDF( "}");
-            count++;
-        }
-        RESULT_APPENDF( "],\"count\":%d}}", count);
-        goto done;
-    }
-
-    /* --- team.dispatch --- */
-    if (strcmp(cmd, "team.dispatch") == 0) {
-        char team_id[64] = {0}, task[1024] = {0};
-        json_extract_string(args_json, "team_id", team_id, sizeof team_id);
-        json_extract_string(args_json, "task", task, sizeof task);
-        if (!team_id[0] || !task[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing team_id or task\"}}");
-            goto done;
-        }
-        bool found = false;
-        for (int i = 0; i < app->team_count; i++) {
-            if (strcmp(team_id, app->teams[i].id) == 0) {
-                found = true;
-                /* Generate dispatch ID */
-                char dispatch_id[64];
-                snprintf(dispatch_id, sizeof dispatch_id, "dispatch-%d-%d", i + 1, app->team_count);
-                RESULT_SETF(
-                    "{\"ok\":true,\"result\":{\"dispatch_id\":\"%s\",\"team_id\":\"%s\",\"task\":\"%s\",\"status\":\"dispatched\"}}",
-                    lmux_json_esc(dispatch_id), lmux_json_esc(team_id), JESC(task));
-                goto done;
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"team not found\"}}");
-            goto done;
-        }
-        goto done;
-    }
-
-    /* --- team.delete --- */
-    if (strcmp(cmd, "team.delete") == 0) {
-        char team_id[64] = {0};
-        json_extract_string(args_json, "team_id", team_id, sizeof team_id);
-        if (!team_id[0]) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing team_id\"}}");
-            goto done;
-        }
-        bool found = false;
-        for (int i = 0; i < app->team_count; i++) {
-            if (strcmp(team_id, app->teams[i].id) == 0) {
-                for (int j = i; j < app->team_count - 1; j++) {
-                    memcpy(&app->teams[j], &app->teams[j + 1], sizeof app->teams[0]);
-                }
-                app->team_count--;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            RESULT_SETF(
-                "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"team not found\"}}");
-            goto done;
-        }
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{}}");
         goto done;
     }
 
@@ -9856,8 +9012,18 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
         }
         lmux_id pid = (lmux_id)atol(p_id);
         size_t count = lmux_feed_entry_count(app, pid);
-        RESULT_SETF(
-            "{\"ok\":true,\"result\":{\"count\":%zu}}", count);
+        /* `entries` lets clients (such as the lmux-feeds extension) read a
+         * panel back; `count` is kept for existing callers. */
+        RESULT_SETF("{\"ok\":true,\"result\":{\"count\":%zu,\"entries\":[", count);
+        size_t n = 0;
+        for (size_t ei = 0; ei < app->feed_entries.len; ei++) {
+            lmux_feed_entry *entry = app->feed_entries.items[ei];
+            if (entry->panel_id != pid) continue;
+            RESULT_APPENDF("%s{\"seq\":%llu,\"event_type\":\"%s\",\"source\":\"%s\",\"text\":\"%s\",\"timestamp\":%lld}",
+                n++ ? "," : "", (unsigned long long)entry->seq, JESC(entry->event_type),
+                JESC(entry->source), JESC(entry->text), (long long)entry->timestamp);
+        }
+        RESULT_APPENDF("]}}");
         goto done;
     }
 
@@ -12254,9 +11420,6 @@ static bool is_readonly_cmd(const char *cmd) {
         "naming.suggest",
         "last_pane", "last_window", "next_window", "previous_window",
         "workspace.group.list",
-        "calendar.list", "calendar.today",
-        "email.unread",
-        "weather.get",
         "clipboard.history",
         "template.list",
         "browser.list",
