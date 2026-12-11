@@ -86,6 +86,14 @@ modules:
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
+        -c src/core/hooks.c -o hooks.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
+        -c src/core/buffer.c -o buffer.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
         -c src/core/dispatch.c -o dispatch.o
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
@@ -95,6 +103,10 @@ modules:
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
         -c src/core/cmd_pane.c -o cmd_pane.o
+      - >
+        gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
+        -Isrc/core -Iinclude
+        -c src/core/cmd_hooks.c -o cmd_hooks.o
       - >
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
@@ -127,7 +139,7 @@ modules:
         gcc -std=c17 -Wall -Wextra -Wpedantic -fPIC -O2 -DNDEBUG
         -Isrc/core -Iinclude
         -c src/core/json.c -o json.o
-      - ar rcs liblmux_core.a json.o model.o pane.o dispatch.o cmd_workspace.o cmd_pane.o osc.o server.o config.o http_server.o control.o format.o registry.o
+      - ar rcs liblmux_core.a json.o model.o pane.o hooks.o buffer.o dispatch.o cmd_workspace.o cmd_pane.o cmd_hooks.o osc.o server.o config.o http_server.o control.o format.o registry.o
       - >
         gcc -std=c17 -Wall -Wextra -O2 -DNDEBUG
         -Iinclude
