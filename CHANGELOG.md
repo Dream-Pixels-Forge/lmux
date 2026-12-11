@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- Flatpak: the sandbox had no access to the home folder, so shells and
+  agents in lmux could not see the user's projects, and `lmux agent-hooks`
+  could not reach the agents' configs. The Flatpak now has
+  `--filesystem=home`.
 - Every workspace showed the same directory and branch (the GUI's or the
   daemon's). A workspace now reports where its focused pane actually is
   and the branch checked out there (worktrees included), updated within a

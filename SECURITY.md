@@ -117,6 +117,10 @@ lmux applies the following hardening practices:
   and refuses when no prompt is wired (fail closed). Per-extension
   exception isolation in event fan-out is preserved. No sandbox: treat
   an approved extension as fully privileged.
+- **Flatpak sandbox** — lmux is a terminal, so its Flatpak grants
+  `--filesystem=home`: the shells and agents you run in it work on your
+  files with your permissions, as in any terminal. Do not treat the
+  sandbox as a boundary around what you run in lmux.
 - **HTTP log server (opt-in, token, loopback Host)** — The log server
   (`/api/logs`, `/api/logs/stream`) is off unless the daemon is started
   with `--http-port N` or `LMUX_HTTP_PORT=N`. It binds 127.0.0.1 only.

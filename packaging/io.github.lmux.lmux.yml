@@ -17,6 +17,11 @@ finish-args:
   - --share=ipc
   # Network for SSH, Tailscale VPN, and companion features
   - --share=network
+  # The home folder: a terminal's shells and agents work in the user's
+  # projects and read their own configs (~/.claude, ~/.codex, ~/.gemini,
+  # ~/.config/opencode, ~/.pi), which `lmux agent-hooks` edits. Without it
+  # the sandbox shows only the app's own data directory.
+  - --filesystem=home
   # D-Bus access for secret storage (SSH keys, tokens)
   - --talk-name=org.freedesktop.secrets
   # Let the Python GUI find its modules
