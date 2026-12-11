@@ -25,8 +25,14 @@ side by side. It started as a Linux take on [cmux](https://github.com/manaflow-a
   ┌────────────────────────────────────▼───────────────────────────────┐
   │ lmux daemon                                                        │
   │  server.c     socket server, SO_PEERCRED same-UID check, rate limit│
-  │  model.c      model + command dispatch (dispatch_command)          │
-  │  registry.c   command table for list-commands / --help             │
+  │  dispatch.c   request parsing, command table (bsearch), epilogue   │
+  │  cmd_*.c      command handlers: workspace, pane, hooks, app        │
+  │  model.c      app lifecycle, workspaces, surfaces, windows         │
+  │  pane.c       pty spawn/teardown, scrollback, view relay, reaping  │
+  │  hooks.c buffer.c notify.c events.c log.c                          │
+  │  snapshot.c util.c extras.c   split out of model.c                 │
+  │  model_internal.h  types and prototypes shared by the files above  │
+  │  registry.c   summaries and help text for list-commands / --help   │
   │  json.c       request field extraction, reply escaping             │
   │  control.c    tmux control-mode (-C) framing and notifications     │
   │  format.c     tmux-style #{...} format expander                    │
@@ -61,10 +67,12 @@ guards the model; read-only commands take the read lock.
 ```
 
 - One request per connection, terminated by a newline.
-- `lmux list-commands` (and `lmux <command> --help`) lists every command
-  from the table in `src/core/registry.c`. That table is descriptive: the
-  actual dispatch is still one long `strcmp` chain in `dispatch_command`
-  (`src/core/model.c`). Moving dispatch onto the table is planned.
+- Dispatch looks the command up in `cmd_table` (`src/core/dispatch.c`), a
+  sorted array with one row per name, aliases included. Each handler is a
+  `cmd_<name>(lmux_cmd_ctx *)` function in one of the `cmd_*.c` files.
+- `lmux list-commands` (and `lmux <command> --help`) take their summaries and
+  help text from `src/core/registry.c`. A unit test checks that every command
+  listed there has a handler.
 - tmux names (`split-window`, `send-keys`, `capture-pane`, ...) are aliases of
   the same commands; `lmux tmux <cmd>` translates tmux argument syntax.
 - `lmux -C` speaks tmux control mode (`%begin`/`%end`, `%output`,

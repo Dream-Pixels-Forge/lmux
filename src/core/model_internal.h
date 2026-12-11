@@ -538,8 +538,11 @@ typedef struct { const char *p; const char *end; } snap_rd;
 
 /* ---- Shared globals ---------------------------------------------- */
 extern const char *const HOOK_EVENT_NAMES[LMUX_HOOK__COUNT];
+extern char g_log_file_path[512];
 
 /* ---- Functions shared between core files -------------------------- */
+bool is_safe_path(const char *path, const char *base_dir);
+void browser_screenshot_root(char *buf, size_t cap);
 bool vec_push(vec_t *v, void *item);
 void vec_remove(vec_t *v, size_t idx);
 lmux_wait_point_ext *wait_point_new(const char *name);
@@ -550,8 +553,14 @@ int wait_point_wake_all(lmux_wait_point_ext *wp);
 int wait_point_wait(lmux_wait_point_ext *wp, int timeout_ms);
 void lmux_clipboard_set(const char *text, size_t len);
 size_t lmux_clipboard_get(char *out, size_t cap);
+int file_explorer_scan_dir(lmux_file_explorer *fe, const char *path);
+void file_explorer_apply_sort(lmux_file_explorer *fe);
+int file_explorer_entry_count(const lmux_file_explorer *fe);
 int pane_spawn_pty(lmux_pane *p);
 void pane_kill_pty(lmux_pane *p);
+bool path_inside_root(const char *abs, const char *root);
+void lmux_data_root(char *buf, size_t cap);
+void lmux_data_path(char *buf, size_t cap, const char *file);
 void lmux_wait_points_unregister_slot(lmux_app *app, int slot);
 lmux_buffer *buffer_find(lmux_app *app, const char *name);
 int lmux_buffer_set(lmux_app *app, const char *name, const char *data, size_t size);
@@ -605,8 +614,17 @@ bool lmux_pane_get_remain_on_exit(const lmux_pane *pane);
 bool lmux_pane_respawn(lmux_pane *pane);
 char *lmux_pane_capture(lmux_pane *pane, long start_line, long end_line);
 void app_focus_changed(lmux_app *app, lmux_pane *p);
+lmux_surface *surface_new(lmux_workspace *ws);
+void app_apply_session_config(lmux_app *a);
 lmux_app *lmux_app_new(const char *socket_path);
+void naming_cache_store(lmux_app *app, const char *cwd,
+                               const char *text, const naming_fingerprint *fp);
+const char *naming_cache_get(lmux_app *app, const char *cwd,
+                                    const naming_fingerprint *fp);
+void naming_cache_free_all(lmux_app *app);
 void lmux_app_free(lmux_app *a);
+size_t log_json_escape(const char *in, char *out, size_t cap);
+int log_line_level(const char *line);
 void lmux_log_set_level(lmux_log_level level);
 void lmux_log_set_file(const char *path);
 void lmux_log_set_json(bool enabled);
@@ -623,6 +641,8 @@ bool lmux_app_is_running(const lmux_app *app);
 void lmux_app_start(lmux_app *a);
 int lmux_app_run(lmux_app *a);
 void lmux_app_wait(lmux_app *a, int timeout_ms);
+lmux_workspace *workspace_create_ex(lmux_app *a, const char *title,
+                                            bool spawn_pty);
 lmux_workspace *lmux_workspace_create(lmux_app *a, const char *title);
 bool ws_owns_pane(const lmux_workspace *ws, const lmux_pane *p);
 void lmux_workspace_close(lmux_app *a, lmux_workspace *ws);
@@ -635,6 +655,8 @@ bool lmux_workspace_get_info(lmux_workspace *ws, lmux_workspace_info *out);
 lmux_id lmux_workspace_get_id(lmux_workspace *ws);
 void lmux_workspace_set_title(lmux_workspace *ws, const char *title);
 void lmux_workspace_set_cwd(lmux_workspace *ws, const char *cwd);
+lmux_surface *lmux_surface_create_ex(lmux_workspace *ws, const char *title,
+                                             bool spawn_pty);
 lmux_surface *lmux_surface_create(lmux_workspace *ws, const char *title);
 void lmux_surface_close(lmux_workspace *ws, lmux_surface *s);
 size_t lmux_surface_count(lmux_workspace *ws);
@@ -666,6 +688,7 @@ void lmux_workspace_notify(lmux_workspace *ws, const char *text, bool waiting);
 size_t lmux_notification_count(lmux_app *app);
 const lmux_notification *lmux_notification_at(lmux_app *app, size_t index);
 void lmux_notification_mark_read(lmux_app *app, uint64_t seq);
+void workspace_mark_all_read(lmux_app *app, lmux_workspace *ws);
 bool lmux_notification_ring_add(lmux_app *app, lmux_id pane_id, const char *reason);
 bool lmux_notification_ring_clear(lmux_app *app, lmux_id pane_id);
 size_t lmux_notification_ring_count(lmux_app *app);
@@ -707,11 +730,20 @@ void stream_event(lmux_app *app, const char *name, const char *category,
                          const char *body_fmt, ...);
 size_t lmux_events_pending(lmux_app *app);
 char *lmux_event_pop(lmux_app *app);
+char *read_line(FILE *f, char *buf, size_t cap);
 void lmux_workspace_refresh(lmux_workspace *ws);
 const char *lmux_socket_path(const lmux_app *app);
 void control_sanitize(char *out, size_t cap, const char *in);
 void control_emit(const char *cls, const char *line);
 void model_save_config(lmux_app *app);
+void naming_run(const char *cwd, const char *const argv[],
+                       char *out, size_t cap);
+void naming_basename(const char *cwd, char *out, size_t cap);
+void naming_add(char names[][256], size_t *n, const char *name);
+void naming_package_json_name(const char *cwd, char *out, size_t cap);
+const char *naming_project_type(const char *cwd);
+bool naming_in_git_repo(const char *cwd);
+naming_fingerprint naming_fingerprint_of(const char *cwd);
 lmux_session_group *session_group_create(lmux_app *app, const char *name);
 bool session_group_add_workspace(lmux_app *app, lmux_id group_id, lmux_id workspace_id);
 void session_group_emit_control(lmux_app *app, lmux_id group_id, const char *action);
@@ -911,6 +943,7 @@ char *lmux_event_next(lmux_app *app, uint64_t *cursor);
 void lmux_app_auto_save(lmux_app *app);
 void lmux_app_auto_restore(lmux_app *app);
 void lmux_app_auto_restore_locked(lmux_app *app);
+void lmux_mkpath(const char *path);
 bool lmux_snapshot_save(const lmux_app *app, const char *path);
 bool lmux_snapshot_load(lmux_app *app, const char *path);
 bool lmux_snapshot_load_with_recovery(lmux_app *app, const char *path);
