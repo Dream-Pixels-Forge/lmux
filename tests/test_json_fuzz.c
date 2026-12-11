@@ -341,15 +341,14 @@ static int load_dispatch_commands(char names[][64]) {
 }
 
 /* Commands with effects outside this process: running hook or agent
- * commands, ssh/browser/cloud/companion calls, writing files, sending keys
+ * commands, ssh/browser calls, writing files, sending keys
  * into shells, quitting. Everything else is fair game. */
 static int has_outside_effects(const char *c) {
     static const char *deny[] = {
-        "hook", "agent", "spawn", "ssh", "browser", "cloud", "companion",
+        "hook", "agent", "spawn", "ssh", "browser",
         "quit", "kill", "shutdown", "exit", "snapshot", "session.save",
         "session.restore", "save", "load", "import", "export", "file_explorer",
-        "pipe", "respawn", "attach", "send", "config.set", "reload", "auth",
-        "email", "calendar", "weather.refresh", "team.dispatch", "open",
+        "pipe", "respawn", "attach", "send", "config.set", "reload", "open",
         "vpn", "update", "install", "notify", "run", "exec", NULL };
     for (int i = 0; deny[i]; i++) if (strstr(c, deny[i])) return 1;
     return 0;

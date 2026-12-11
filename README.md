@@ -140,9 +140,6 @@ make install-deb
 | Feature | Commands |
 |---------|----------|
 | **Agent hibernation** | Auto-hibernate after 300s idle; `agent.hibernate`, `agent.resume`, `agent.list` |
-| **Agent teams** | `team.create`, `team.add`, `team.remove`, `team.list`, `team.dispatch`, `team.delete` |
-| **Cloud VMs** | `cloud_vm.list`, `cloud_vm.create`, `cloud_vm.destroy`, `cloud_vm.ssh` |
-| **iOS companion** | `ios.register`, `ios.status`, `ios.notify`, `ios.unregister` |
 
 ### Productivity
 
@@ -160,11 +157,11 @@ make install-deb
 
 | Feature | Commands |
 |---------|----------|
-| **Feed panel** | `feed.create`, `feed.list`, `feed.close`, `feed.entry_add/list` |
-| **Calendar** | `calendar.import`, `calendar.today`, `calendar.upcoming` |
-| **Email** | `email.import`, `email.list`, `email.search` |
-| **Weather** | `weather.get`, `weather.set_location`, `weather.refresh` |
+| **Feed panel** | `feed.panel.create`, `feed.panel.list`, `feed.panel.close`, `feed.entry.add`, `feed.entry.list` |
 | **Performance profiling** | `profile.status`, `profile.start`, `profile.stop`, `profile.list` |
+
+Calendar (.ics) and email (mbox) feeds are an optional extension, not part
+of the daemon: see [extensions/feeds](extensions/feeds/README.md).
 
 ### Notifications
 
@@ -389,8 +386,6 @@ python3 tests/benchmarks.py
 | **Platform** | macOS only | Linux (cross-platform core) |
 | **Core** | Swift/Ghostty | C17 static library |
 | **Security** | Basic auth | Rate limiting, path traversal, TOCTOU |
-| **Agent teams** | No | Yes (create/add/dispatch/delete) |
-| **Cloud VMs** | No | Yes (list/create/destroy/ssh) |
 | **Clipboard history** | No | Yes |
 | **Workspace templates** | No | Yes |
 | **Performance profiling** | No | Yes |

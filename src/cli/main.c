@@ -950,13 +950,6 @@ static char *build_json_command(int argc, char **argv) {
             }
         }
     }
-    /* auth */
-    else if (strcmp(cmd, "auth") == 0 ||
-             strcmp(cmd, "auth_status") == 0 ||
-             strcmp(cmd, "auth_login") == 0 ||
-             strcmp(cmd, "auth_logout") == 0) {
-        /* args: {} — args_len stays 0 */
-    }
     /* clear-history — no args */
     else if (strcmp(cmd, "clear_history") == 0) {
         /* args: {} — args_len stays 0 */
