@@ -122,6 +122,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- Reviewing a task: `lmux task diff` (changes since its base, uncommitted
+  included; `--stat`, `--pane`), `task commit -m`, `task push`, `task pr`
+  (push, then `gh pr create`; refuses uncommitted work) and `task open`.
+  Inside a task's worktree the task name can be left out.
 - Per-repository task setup: `.lmux/setup.sh` runs in each new task's
   worktree (install dependencies, copy `.env` from the main checkout, ...)
   once you approve its exact content. lmux shows it, pins its SHA-256, and

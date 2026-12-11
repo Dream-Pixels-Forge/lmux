@@ -80,6 +80,13 @@ close the workspace first and refuse uncommitted changes. `task doctor
 [--fix]` finds worktrees git still has but no task owns, tasks whose
 worktree is gone, and stray directories.
 
+Reviewing a task: `task diff` shows its changes against the merge base
+with its base branch, uncommitted work included (`--pane` opens that in a
+pane of the task's workspace); `task commit -m` commits everything in the
+worktree; `task push` and `task pr` push the branch and open a pull
+request with `gh pr create --base <base> --head <branch>`. Inside a task's
+worktree the name can be omitted.
+
 A repository's `.lmux/setup.sh` (from the new worktree) runs there before
 the agent starts, with `LMUX_TASK_NAME`, `LMUX_TASK_ROOT`,
 `LMUX_TASK_BRANCH` and `LMUX_REPO` set, but only once its exact content is
