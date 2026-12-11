@@ -85,7 +85,6 @@ lmux/
 │   └── lmux.py              # Python test client
 ├── scripts/               # Build scripts (Node.js ESM)
 ├── packaging/             # Debian/AppImage packaging
-├── dev-notes/             # Development documentation
 └── .github/workflows/     # CI/CD
     ├── ci.yml             # Build + test + lint + package
     ├── nightly.yml        # Nightly build + release
@@ -143,3 +142,30 @@ make install-deb
 ./packaging/build-appimage.sh
 # Produces: build/lmux-<version>-x86_64.AppImage
 ```
+
+## Working on the code
+
+Notes for contributors, kept from the maintainers' handoff.
+
+- Build with `node scripts/build-core.mjs && node scripts/build-cli.mjs` (or
+  `make build`). Rebuild the CLI whenever you rebuild the core: it links the
+  static library, so a stale `liblmux_core.a` gives confusing results.
+- Fast checks: `node scripts/test.mjs --unit`, then `--sanitize --unit`.
+  Full gate: `python3 tests/test_integration.py` (about 70 s).
+- Run test suites one at a time, and never start a second integration
+  runner while one is live: they share socket paths.
+- GUI tests need a display: `xvfb-run -a python3 tests/test_gui_startup.py`.
+  Without GTK bindings they skip, which looks like a pass.
+- **Command replies:** build them with `RESULT_SETF(...)` /
+  `RESULT_APPENDF(...)` and wrap every user string in `lmux_json_esc()`
+  (`JESC()`). `test_json_fuzz` fails a new handler that forgets either.
+- **Child processes:** don't install a SIGCHLD reaper and don't
+  `waitpid(-1)`. The daemon's tick owns reaping (`reap_stray_children`);
+  code that forks and waits for its own child does so under the model lock.
+- Local cppcheck over `model.c` takes many minutes; CI's `lint` job runs it.
+- The Flatpak manifest pins Python wheel tags to the GNOME SDK's Python. A
+  preflight assertion in the manifest fails loudly when the SDK changes;
+  re-probe the tags when it does.
+- Reproduce a failure before fixing it, and when a check fails but the diff
+  can't explain it, check the check (a concurrent test runner caused one
+  past "regression").

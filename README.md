@@ -397,7 +397,6 @@ python3 tests/benchmarks.py
 | **Tests** | ~100 | ~400 integration + C unit + fuzz |
 | **Supply chain** | None | SBOM + signing + Trivy |
 
-See [dev-notes/COMPARISON.md](dev-notes/COMPARISON.md) for detailed analysis.
 
 ---
 

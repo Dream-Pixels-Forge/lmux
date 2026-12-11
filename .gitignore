@@ -1,6 +1,10 @@
+# Maintainers' working notes. They live in a separate private repo; a local
+# copy may sit here, untracked.
+dev-notes/
+
 # Snapshot artifacts written into the repo root by tests run against the
-# daemon's cwd (see dev-notes/GOAL_GATES.md). Must never be committed: they
-# embed the local home path, shell, and workspace layout.
+# daemon's cwd. Must never be committed: they embed the local home path,
+# shell, and workspace layout.
 *.json.bak
 /named.json
 /snap-*.json
