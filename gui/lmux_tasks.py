@@ -8,7 +8,6 @@ whose first pane runs the agent in that worktree:
     lmux task archive fix-the-login-redirect-3f2a   # drop the worktree, keep the branch
     lmux task rm fix-the-login-redirect-3f2a        # drop worktree and branch
     lmux task doctor [--fix]                        # find orphaned worktrees
-    lmux task trust                                 # approve .lmux/setup.sh
     lmux task diff [NAME] [--stat|--pane]           # changes since the task's base
     lmux task commit [NAME] -m "message"            # commit everything in the worktree
     lmux task push [NAME]                           # push the task's branch
@@ -17,11 +16,6 @@ whose first pane runs the agent in that worktree:
     lmux task status [NAME]                         # branch, changes, ports, PR and checks
 
 Inside a task's worktree (or its panes) NAME can be left out.
-
-A repository can ship .lmux/setup.sh to prepare each new worktree (install
-dependencies, copy .env from the main checkout, ...). It is code from the
-repository, so it runs only after you approve that exact content: lmux pins
-its SHA-256 per repository and asks again whenever it changes.
 
 Worktrees live under $XDG_DATA_HOME/lmux/worktrees/<repo>-<hash>/<task>, so
 they never clutter the repository or its parent directory. Git runs here,
@@ -44,7 +38,6 @@ import sys
 from pathlib import Path
 
 BRANCH_PREFIX = "lmux/"
-SETUP_SCRIPT = Path(".lmux") / "setup.sh"
 
 # How each agent is started with a first prompt. The pane keeps a shell
 # after the agent exits, so its output stays readable.
@@ -185,102 +178,6 @@ def lmux_worktrees(repo: Path) -> dict[Path, str]:
     return found
 
 
-# ── setup script trust ──────────────────────────────────────────────
-
-def trust_db_path() -> Path:
-    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "lmux" / "task_setup_trust.json"
-
-
-def load_trust() -> dict:
-    try:
-        data = json.loads(trust_db_path().read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def save_trust(db: dict) -> None:
-    p = trust_db_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(db, f, indent=2, sort_keys=True)
-    os.replace(tmp, p)
-
-
-def script_digest(script: Path) -> str:
-    return hashlib.sha256(script.read_bytes()).hexdigest()
-
-
-def is_trusted(repo: Path, script: Path) -> bool:
-    entry = load_trust().get(str(repo))
-    return bool(entry) and entry.get("sha256") == script_digest(script)
-
-
-def pin_trust(repo: Path, script: Path) -> None:
-    db = load_trust()
-    db[str(repo)] = {"sha256": script_digest(script), "script": str(SETUP_SCRIPT)}
-    save_trust(db)
-
-
-def revoke_trust(repo: Path) -> bool:
-    db = load_trust()
-    if str(repo) not in db:
-        return False
-    del db[str(repo)]
-    save_trust(db)
-    return True
-
-
-def show_script(script: Path, out=sys.stderr) -> None:
-    text = script.read_text(errors="replace")
-    print(f"--- {script} (sha256 {script_digest(script)[:16]}…) ---", file=out)
-    print(text.rstrip("\n"), file=out)
-    print("--- end ---", file=out)
-
-
-def ask_setup(repo: Path, script: Path) -> str:
-    """Interactive approval: 'once', 'always' or 'no'."""
-    changed = str(repo) in load_trust()
-    why = "changed since you approved it" if changed else "has not been approved"
-    print(f"{SETUP_SCRIPT} in {repo} {why}. It will run in the new worktree:", file=sys.stderr)
-    show_script(script)
-    reply = input("Run it? [o]nce / [a]lways for this content / [N]o: ").strip().lower()
-    return {"o": "once", "once": "once", "a": "always", "always": "always"}.get(reply, "no")
-
-
-def run_setup(a, repo: Path, root: Path, name: str, branch: str) -> bool:
-    """Run the worktree's .lmux/setup.sh if approved. False if it failed."""
-    script = root / SETUP_SCRIPT
-    if a.no_setup or not script.is_file():
-        return True
-    if a.trust_setup:
-        pin_trust(repo, script)
-    elif not is_trusted(repo, script):
-        if not sys.stdin.isatty():
-            print(f"lmux task: skipped {SETUP_SCRIPT}: not approved (review it with "
-                  "`lmux task trust`, or pass --trust-setup)", file=sys.stderr)
-            return True
-        choice = ask_setup(repo, script)
-        if choice == "no":
-            print(f"skipped {SETUP_SCRIPT}", file=sys.stderr)
-            return True
-        if choice == "always":
-            pin_trust(repo, script)
-    env = dict(os.environ, LMUX_TASK_NAME=name, LMUX_TASK_ROOT=str(root),
-               LMUX_TASK_BRANCH=branch, LMUX_REPO=str(repo))
-    argv = [str(script)] if os.access(script, os.X_OK) else ["sh", str(script)]
-    print(f"running {SETUP_SCRIPT} …", file=sys.stderr)
-    r = subprocess.run(argv, cwd=str(root), env=env, stdin=subprocess.DEVNULL,
-                       stdout=sys.stderr)
-    if r.returncode != 0:
-        print(f"lmux task: {SETUP_SCRIPT} failed (exit {r.returncode})", file=sys.stderr)
-        return False
-    return True
-
-
 # ── commands ────────────────────────────────────────────────────────
 
 def agent_command(agent: str | None, prompt: str, override: str | None) -> str | None:
@@ -327,10 +224,6 @@ def cmd_new(a) -> int:
         raise TaskError(f"{root} exists; run `lmux task doctor`")
     root.parent.mkdir(parents=True, exist_ok=True)
     git("worktree", "add", "-q", "-b", branch, str(root), base, cwd=repo)
-    if not run_setup(a, repo, root, name, branch):
-        git("worktree", "remove", "--force", str(root), cwd=repo, check=False)
-        git("branch", "-D", branch, cwd=repo, check=False)
-        raise TaskError("task not created (pass --no-setup to skip the setup script)")
     try:
         t = daemon("task.create", name=name, repo=str(repo), root=str(root), branch=branch,
                    base=base, agent=a.agent, title=a.title or (prompt[:60] if prompt else name),
@@ -653,34 +546,6 @@ def cmd_doctor(a) -> int:
     return 1 if problems else 0
 
 
-def cmd_trust(a) -> int:
-    repo = main_repo(a.repo)
-    script = repo / SETUP_SCRIPT
-    if a.revoke:
-        print("revoked" if revoke_trust(repo) else "nothing was approved", "for", repo)
-        return 0
-    if not script.is_file():
-        print(f"{repo} has no {SETUP_SCRIPT}")
-        return 0
-    if is_trusted(repo, script):
-        print(f"{SETUP_SCRIPT} in {repo} is approved (this exact content)")
-        return 0
-    show_script(script, out=sys.stdout)
-    if a.yes:
-        ok = True
-    elif sys.stdin.isatty():
-        ok = input("Approve this content for new tasks? [y/N] ").strip().lower() in ("y", "yes")
-    else:
-        print("not approved: rerun with --yes to approve this content", file=sys.stderr)
-        return 1
-    if ok:
-        pin_trust(repo, script)
-        print("approved; it will run for new tasks until it changes")
-        return 0
-    print("not approved")
-    return 1
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="lmux task", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="action", required=True)
@@ -694,9 +559,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base", help="branch or commit to start from (default: current HEAD)")
     p.add_argument("--branch", help=f"branch to create (default: {BRANCH_PREFIX}<name>)")
     p.add_argument("--command", help="command for the first pane instead of the agent")
-    p.add_argument("--no-setup", action="store_true", help=f"do not run {SETUP_SCRIPT}")
-    p.add_argument("--trust-setup", action="store_true",
-                   help=f"approve {SETUP_SCRIPT} as it is now, and run it")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_new)
 
@@ -718,12 +580,6 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--force", action="store_true",
                        help="discard uncommitted changes (rm: and delete an unmerged branch)")
         p.set_defaults(func=func)
-
-    p = sub.add_parser("trust", help=f"review and approve the repository's {SETUP_SCRIPT}")
-    p.add_argument("--repo", default=".")
-    p.add_argument("--yes", action="store_true", help="approve without asking")
-    p.add_argument("--revoke", action="store_true", help="forget the approval")
-    p.set_defaults(func=cmd_trust)
 
     p = sub.add_parser("diff", help="changes since the task's base, uncommitted included")
     p.add_argument("name", nargs="?")

@@ -134,11 +134,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   included; `--stat`, `--pane`), `task commit -m`, `task push`, `task pr`
   (push, then `gh pr create`; refuses uncommitted work) and `task open`.
   Inside a task's worktree the task name can be left out.
-- Per-repository task setup: `.lmux/setup.sh` runs in each new task's
-  worktree (install dependencies, copy `.env` from the main checkout, ...)
-  once you approve its exact content. lmux shows it, pins its SHA-256, and
-  asks again when it changes. `lmux task trust` reviews and approves it;
-  `--no-setup` skips it; a failing script leaves no task behind.
 - `lmux task`: run several agents on one repository without collisions.
   `lmux task new "fix the login redirect" --agent claude` creates branch
   `lmux/<name>` and a worktree outside the repository
