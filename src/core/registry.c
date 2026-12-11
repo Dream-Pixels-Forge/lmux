@@ -138,9 +138,6 @@ static const lmux_cmd_entry lmux_cmd_table[] = {
     { "wait-for",                 "Wait for a named condition", "Usage: wait-for <name>\nWaits for a named condition.\nArguments:\n  <name>  Condition name (string)" },
 
     /* Auth */
-    { "auth",                     "Show authentication status", "Usage: auth\nShows authentication status." },
-    { "auth.login",               "Log in", "Usage: auth.login\nLogs in." },
-    { "auth.logout",              "Log out", "Usage: auth.logout\nLogs out." },
 
     /* Health / metrics */
     { "health.live",              "Check if the daemon is alive", "Usage: health.live\nChecks if the daemon is alive." },
@@ -190,17 +187,6 @@ static const lmux_cmd_entry lmux_cmd_table[] = {
     { "search.cancel",            "Cancel a search", "Usage: search.cancel\nCancels a search." },
     { "search.status",            "Show search status", "Usage: search.status\nShows search status." },
 
-    /* Calendar / email / weather */
-    { "calendar.import",          "Import a calendar", "Usage: calendar.import\nImports a calendar." },
-    { "calendar.today",           "Show today's calendar events", "Usage: calendar.today\nShows today's calendar events." },
-    { "calendar.upcoming",        "Show upcoming calendar events", "Usage: calendar.upcoming\nShows upcoming calendar events." },
-    { "email.import",             "Import email", "Usage: email.import\nImports email." },
-    { "email.list",               "List email", "Usage: email.list\nLists email." },
-    { "email.search",             "Search email", "Usage: email.search\nSearches email." },
-    { "weather.get",              "Get weather", "Usage: weather.get\nGets weather." },
-    { "weather.set_location",     "Set weather location", "Usage: weather.set_location <location>\nSets weather location.\nArguments:\n  <location>  Location (string)" },
-    { "weather.refresh",          "Refresh weather", "Usage: weather.refresh\nRefreshes weather." },
-
     /* Clipboard */
     { "clipboard.copy",           "Copy to clipboard", "Usage: clipboard.copy\nCopies selected text to clipboard." },
     { "clipboard.paste",          "Paste from clipboard", "Usage: clipboard.paste\nPastes text from clipboard." },
@@ -218,26 +204,6 @@ static const lmux_cmd_entry lmux_cmd_table[] = {
     { "profile.start",            "Start profiling", "Usage: profile.start\nStarts profiling." },
     { "profile.stop",             "Stop profiling", "Usage: profile.stop\nStops profiling." },
     { "profile.list",             "List profiles", "Usage: profile.list\nLists all profiles." },
-
-    /* Cloud VMs */
-    { "cloud.vms.list",           "List cloud VMs", "Usage: cloud.vms\nLists all cloud VMs." },
-    { "cloud.vms.create",         "Create a cloud VM", "Usage: cloud.vms.create <name> <type> [size] [region]\nCreates a cloud VM.\nArguments:\n  <name>   VM name (string)\n  <type>   VM type (string)\n  [size]   VM size (string, optional)\n  [region] Region (string, optional)" },
-    { "cloud.vms.destroy",        "Destroy a cloud VM", "Usage: cloud.vms.destroy <id>\nDestroys a cloud VM.\nArguments:\n  <id>  VM ID (integer)" },
-    { "cloud.vms.ssh",            "SSH to a cloud VM", "Usage: cloud.vms.ssh <id>\nSSHs to a cloud VM.\nArguments:\n  <id>  VM ID (integer)" },
-
-    /* Companion */
-    { "companion.register",       "Register a companion device", "Usage: companion.register <name> <type> <id>\nRegisters a companion device.\nArguments:\n  <name>  Device name (string)\n  <type>  Device type (string)\n  <id>    Device ID (string)" },
-    { "companion.status",         "Show companion status", "Usage: companion.status [id]\nShows companion status.\nArguments:\n  [id]  Companion ID (string, optional, omits to show all)" },
-    { "companion.notify",         "Notify a companion device", "Usage: companion.notify <id> <message>\nNotifies a companion device.\nArguments:\n  <id>    Companion ID (string)\n  <message> Message to send (string)" },
-    { "companion.unregister",     "Unregister a companion device", "Usage: companion.unregister <id>\nUnregisters a companion device.\nArguments:\n  <id>  Companion ID (string)" },
-
-    /* Teams */
-    { "team.create",              "Create an agent team", "Usage: team.create <name>\nCreates an agent team.\nArguments:\n  <name>  Team name (string)" },
-    { "team.add",                 "Add an agent to a team", "Usage: team.add <name> <agent_id>\nAdds an agent to a team.\nArguments:\n  <name>    Team name (string)\n  <agent_id> Agent ID (integer)" },
-    { "team.remove",              "Remove an agent from a team", "Usage: team.remove <name> <agent_id>\nRemoves an agent from a team.\nArguments:\n  <name>    Team name (string)\n  <agent_id> Agent ID (integer)" },
-    { "team.list",                "List agent teams", "Usage: team.list\nLists all agent teams." },
-    { "team.dispatch",            "Dispatch work to a team", "Usage: team.dispatch <name> <command>\nDispatches work to a team.\nArguments:\n  <name>    Team name (string)\n  <command> Command to run (string)" },
-    { "team.delete",              "Delete an agent team", "Usage: team.delete <name>\nDeletes an agent team.\nArguments:\n  <name>  Team name (string)" },
 
     /* File explorer */
     { "file_explorer.navigate",   "Navigate the file explorer", "Usage: file_explorer.navigate <path>\nNavigates the file explorer to a path.\nArguments:\n  <path>  File system path (string)" },

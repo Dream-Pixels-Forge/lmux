@@ -88,6 +88,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tests/test_json_fuzz.c`: regressions plus fuzzing of the JSON layer and
   dispatcher, asserting every response and event stays valid JSON.
 
+### Removed
+- Commands that reported success without doing anything. They now fail with
+  error code `removed` (one release), then become unknown commands:
+  - `weather.*` returned temperatures made up from a hash of the place name.
+  - `cloud.vms.*` kept "VMs" in an in-memory list and called them running.
+  - `team.*`: `team.dispatch` answered "dispatched" and sent nothing.
+  - `companion.*` (the daemon's phone-companion commands) answered "sent"
+    without contacting a device. The GUI pairing module `gui/companion.py`
+    is unchanged.
+  - `auth`, `auth.login`, `auth.logout`: a stub. The daemon's access control
+    is the socket's SO_PEERCRED check.
+- `calendar.*` and `email.*` moved out of the daemon into the optional
+  [lmux-feeds](extensions/feeds/README.md) extension. The daemon answers them
+  with `removed` and a pointer to the extension.
+
+### Added
+- `feed.entry.list` now returns the panel's `entries` (seq, event_type,
+  source, text, timestamp) as well as `count`.
+- `extensions/feeds/lmux_feeds.py`: calendar and email import and queries,
+  against daemon feed panels. `calendar upcoming --days` now filters by date;
+  the daemon version ignored it.
+
 ## [1.2.0] - 2026-10-13
 
 ### Changed
