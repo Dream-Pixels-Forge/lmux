@@ -13,6 +13,7 @@ whose first pane runs the agent in that worktree:
     lmux task push [NAME]                           # push the task's branch
     lmux task pr [NAME] [--title T] [--draft]       # open a pull request (gh)
     lmux task open NAME                             # switch to the task's workspace
+    lmux task status [NAME]                         # branch, changes, ports, PR and checks
 
 Inside a task's worktree (or its panes) NAME can be left out.
 
@@ -351,15 +352,82 @@ def cmd_open(a) -> int:
     return 0
 
 
+def pr_status(t: dict) -> dict | None:
+    """The task branch's pull request via gh, or None (no gh, no PR, offline)."""
+    gh = shutil.which("gh")
+    root = Path(t["root"])
+    if not gh or not root.exists() or not t.get("branch"):
+        return None
+    r = subprocess.run([gh, "pr", "view", t["branch"], "--json",
+                        "number,state,url,isDraft,reviewDecision,statusCheckRollup"],
+                       cwd=str(root), capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        return None
+    try:
+        pr = json.loads(r.stdout)
+    except ValueError:
+        return None
+    checks = {"passed": 0, "failed": 0, "pending": 0}
+    for c in pr.get("statusCheckRollup") or []:
+        result = (c.get("conclusion") or c.get("state") or "").upper()
+        if result in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            checks["passed"] += 1
+        elif result in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"):
+            checks["failed"] += 1
+        else:
+            checks["pending"] += 1
+    return {"number": pr.get("number"), "state": pr.get("state"), "url": pr.get("url"),
+            "draft": bool(pr.get("isDraft")), "review": pr.get("reviewDecision") or "",
+            "checks": checks}
+
+
+def pr_label(pr: dict | None) -> str:
+    if not pr:
+        return ""
+    c = pr["checks"]
+    checks = (" ✗" if c["failed"] else " …" if c["pending"] else " ✓" if c["passed"] else "")
+    kind = "draft" if pr["draft"] and pr["state"] == "OPEN" else pr["state"].lower()
+    return f" PR #{pr['number']} {kind}{checks}"
+
+
+def task_row(t: dict, with_pr: bool) -> dict:
+    root = Path(t["root"])
+    ab = ahead_behind(root, t.get("base", ""))
+    return {**t, "dirty": len(dirty_files(root)),
+            "ahead": ab[0] if ab else None, "behind": ab[1] if ab else None,
+            "pr": pr_status(t) if with_pr else None}
+
+
+def cmd_status(a) -> int:
+    r = task_row(_task(a.name), with_pr=True)
+    if a.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    ab = "" if r["ahead"] is None else f", {r['ahead']} ahead / {r['behind']} behind {r['base']}"
+    print(f"{r['name']}  ({r['title']})")
+    print(f"  branch    {r['checked_out'] or r['branch']}{ab}")
+    print(f"  worktree  {r['root']}" + ("" if r["root_exists"] else "  (missing)"))
+    print(f"  changes   {r['dirty'] or 'none'}")
+    print(f"  agent     {r.get('agent') or '-'}: {r.get('agent_state') or 'none'}"
+          + (f" ({r['agent_reason']})" if r.get("agent_reason") else ""))
+    ports = ", ".join(str(p) for p in r.get("ports") or []) or "none"
+    print(f"  ports     {ports}")
+    pr = r["pr"]
+    if pr:
+        c = pr["checks"]
+        review = f", review {pr['review'].lower().replace('_', ' ')}" if pr["review"] else ""
+        print(f"  PR        #{pr['number']} {pr['state'].lower()}{' (draft)' if pr['draft'] else ''}"
+              f"{review}: {pr['url']}")
+        print(f"  checks    {c['passed']} passed, {c['failed']} failed, {c['pending']} pending")
+    else:
+        print("  PR        none" + ("" if shutil.which("gh") else " (gh not installed)"))
+    return 0
+
+
 def cmd_list(a) -> int:
     repo = str(main_repo(a.repo)) if a.repo else None
     tasks = daemon("task.list", repo=repo).get("tasks", [])
-    rows = []
-    for t in tasks:
-        root = Path(t["root"])
-        ab = ahead_behind(root, t.get("base", ""))
-        rows.append({**t, "dirty": len(dirty_files(root)),
-                     "ahead": ab[0] if ab else None, "behind": ab[1] if ab else None})
+    rows = [task_row(t, with_pr=a.pr) for t in tasks]
     if a.json:
         print(json.dumps(rows, indent=2))
         return 0
@@ -371,7 +439,9 @@ def cmd_list(a) -> int:
         dirty = f" {r['dirty']} changed" if r["dirty"] else ""
         missing = "" if r["root_exists"] else " (worktree missing)"
         state = r.get("agent_state") or "-"
-        print(f"{r['name']:<36} {state:<8} {r['checked_out'] or r['branch']}{ab}{dirty}{missing}")
+        ports = (" :" + ",".join(str(p) for p in r["ports"])) if r.get("ports") else ""
+        print(f"{r['name']:<36} {state:<8} {r['checked_out'] or r['branch']}{ab}{dirty}"
+              f"{ports}{pr_label(r['pr'])}{missing}")
     return 0
 
 
@@ -494,8 +564,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("list", aliases=["ls"], help="tasks with branch, changes and agent state")
     p.add_argument("--repo", help="only this repository's tasks")
+    p.add_argument("--pr", action="store_true", help="also look up each branch's PR with gh")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("status", help="one task: branch, changes, agent, ports, PR and checks")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
 
     for name, func, text in (("archive", cmd_archive, "remove the worktree, keep the branch"),
                              ("rm", cmd_rm, "remove the worktree and the branch")):
