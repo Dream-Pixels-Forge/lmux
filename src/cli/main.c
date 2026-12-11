@@ -1911,7 +1911,7 @@ static void print_usage(void) {
     printf("  metrics                            Show server metrics\n");
     printf("  logs [level] [--follow] [--limit N]  Show recent logs (level: debug|info|warn|error)\n");
     printf("  agent-hooks status|diff|install|uninstall [AGENT...] [--yes]\n");
-    printf("                                     Add lmux state hooks to Claude Code, Codex, Gemini\n");
+    printf("                                     Add lmux state hooks to Claude Code, Codex, Gemini, OpenCode, pi\n");
     printf("  control.attach                     Enter control mode (framed; use with -C)\n");
     printf("  refresh-client [-B name:what:format] Subscribe/unsubscribe control notifications\n\n");
     printf("Tmux compatibility:\n");

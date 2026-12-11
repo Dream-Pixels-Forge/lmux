@@ -149,12 +149,16 @@ shell while the daemon is reachable; it renders the daemon's panes.
 - **Hook installer.** `lmux agent-hooks install [AGENT...]` runs
   `gui/agent_integrations.py`, which writes those hooks into each agent's own
   config: `~/.claude/settings.json`, `~/.codex/hooks.json` (`$CODEX_HOME`)
-  and `~/.gemini/settings.json`. It shows a diff, backs the file up next to
-  itself, writes atomically, and `uninstall` removes only lmux's entries.
+  and `~/.gemini/settings.json`; for OpenCode and pi it writes a plugin file
+  (`~/.config/opencode/plugins/lmux-agent-state.js`,
+  `~/.pi/agent/extensions/lmux-agent-state.js`) that reports the same
+  states from their event APIs. It shows a diff, backs the file up next to
+  itself, writes atomically, and `uninstall` removes only lmux's entries
+  (a plugin file only when it carries lmux's marker line).
   The hook command is a no-op outside an lmux pane and always exits 0 with
   no output. Codex runs new hooks only once the user trusts them in Codex.
-- Not yet: OpenCode and pi (plugin files, not JSON hooks) and a heuristic
-  fallback for agents without hooks. Both are the rest of Phase 2.
+- Not yet: a heuristic fallback for agents without hooks, and the GUI
+  sidebar showing each agent's state. Both are the rest of Phase 2.
 
 ## Security boundary
 

@@ -24,9 +24,10 @@ LMUX = "/opt/lmux/bin/lmux"
 class _Home(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="lmux-ai-home-"))
-        self._old = {k: os.environ.get(k) for k in ("HOME", "CODEX_HOME")}
+        self._old = {k: os.environ.get(k) for k in ("HOME", "CODEX_HOME", "XDG_CONFIG_HOME")}
         os.environ["HOME"] = str(self.home)
         os.environ.pop("CODEX_HOME", None)
+        os.environ.pop("XDG_CONFIG_HOME", None)
 
     def tearDown(self):
         for k, v in self._old.items():
@@ -199,6 +200,59 @@ class TestUninstall(_Home):
         self.assertEqual(out.count("nothing to change"), len(ai.AGENTS))
         for a in ai.AGENTS:
             self.assertFalse(self.cfg(a).exists())
+
+
+class TestPluginFiles(_Home):
+    def test_install_writes_plugin_with_marker_and_lmux_path(self):
+        rc, out = self.run_main("install", "opencode", "pi", "--yes")
+        self.assertEqual(rc, 0, out)
+        oc = self.home / ".config/opencode/plugins/lmux-agent-state.js"
+        pi = self.home / ".pi/agent/extensions/lmux-agent-state.js"
+        for p in (oc, pi):
+            text = p.read_text()
+            self.assertTrue(text.startswith(ai.MARKER), p)
+            self.assertIn(f'const LMUX = "{LMUX}";', text)
+            self.assertNotIn("__LMUX__", text)
+        self.assertIn("permission.asked", oc.read_text())
+        self.assertIn('pi.on("ui_prompt_start"', pi.read_text())
+
+    def test_opencode_follows_xdg_config_home(self):
+        os.environ["XDG_CONFIG_HOME"] = str(self.home / "xdg")
+        self.run_main("install", "opencode", "--yes")
+        self.assertTrue((self.home / "xdg/opencode/plugins/lmux-agent-state.js").exists())
+
+    def test_lmux_path_is_a_safe_js_string(self):
+        text = ai.AGENTS["pi"].render('/opt/a"b\\c/lmux')
+        self.assertIn('const LMUX = "/opt/a\\"b\\\\c/lmux";', text)
+
+    def test_install_twice_changes_nothing(self):
+        self.run_main("install", "pi", "--yes")
+        rc, out = self.run_main("install", "pi", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertIn("nothing to change", out)
+
+    def test_a_foreign_file_is_never_overwritten(self):
+        p = ai.AGENTS["pi"].path()
+        p.parent.mkdir(parents=True)
+        p.write_text("export default function (pi) {}\n")
+        rc, _ = self.run_main("install", "pi", "--yes")
+        self.assertEqual(rc, 1)
+        self.assertEqual(p.read_text(), "export default function (pi) {}\n")
+        rc, out = self.run_main("uninstall", "pi", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertTrue(p.exists())
+        self.assertIn("not lmux's", ai.status(ai.AGENTS["pi"])["state"])
+
+    def test_uninstall_removes_the_file_and_keeps_a_backup(self):
+        self.run_main("install", "opencode", "--yes")
+        p = ai.AGENTS["opencode"].path()
+        written = p.read_text()
+        rc, out = self.run_main("uninstall", "opencode", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(p.exists())
+        backups = list(p.parent.glob("lmux-agent-state.js.lmux-backup-*"))
+        self.assertEqual([b.read_text() for b in backups], [written])
+        self.assertIn("removed", out)
 
 
 class TestStatus(_Home):

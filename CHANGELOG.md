@@ -122,6 +122,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps everything else in it, and `uninstall` removes only lmux's entries.
   The hooks do nothing outside an lmux pane. Codex asks you to trust new
   hooks before it runs them.
+- `lmux agent-hooks install opencode pi` writes a plugin for OpenCode
+  (`~/.config/opencode/plugins/lmux-agent-state.js`) and an extension for pi
+  (`~/.pi/agent/extensions/lmux-agent-state.js`) that report the same states
+  from their event APIs. An existing file that lmux did not write is never
+  overwritten or removed.
 - `src/core/json.c` / `include/lmux_json.h`: the shared JSON field helpers
   used by the dispatcher, server and config loader.
 - `tests/test_json_fuzz.c`: regressions plus fuzzing of the JSON layer and
