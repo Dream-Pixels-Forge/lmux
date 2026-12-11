@@ -16,7 +16,7 @@
  *   lmux help                           # show help
  *   lmux version                        # show version
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE      /* SO_PEERCRED, struct ucred (implies POSIX 2008) */
 
 
 #include "lmux.h"
@@ -75,17 +75,32 @@ static int connect_socket(const char *path) {
         fprintf(stderr, "lmux: socket() failed: %s\n", strerror(errno));
         return -1;
     }
-/* Set FD_CLOEXEC so the socket is not inherited by forked processes */
-fcntl(fd, F_SETFD, FD_CLOEXEC);
+    /* Set FD_CLOEXEC so the socket is not inherited by forked processes */
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
 
-/* Original code continues */
-memset(&addr, 0, sizeof addr);
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, path, sizeof addr.sun_path - 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
         fprintf(stderr, "lmux: connect(%s) failed: %s\n",
                 path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    /* Only talk to a daemon run by this user. Without XDG_RUNTIME_DIR the
+     * default socket is /tmp/lmux.sock, which another local user could
+     * create first and then receive our send-keys payloads. The daemon
+     * already checks its peers the same way (SO_PEERCRED). */
+    struct ucred cred;
+    socklen_t cred_len = sizeof cred;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0) {
+        fprintf(stderr, "lmux: cannot check who owns %s: %s\n", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (cred.uid != getuid()) {
+        fprintf(stderr, "lmux: refusing %s: it is served by uid %u, not you (uid %u)\n",
+                path, (unsigned)cred.uid, (unsigned)getuid());
         close(fd);
         return -1;
     }
