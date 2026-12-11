@@ -87,11 +87,7 @@ worktree; `task push` and `task pr` push the branch and open a pull
 request with `gh pr create --base <base> --head <branch>`. Inside a task's
 worktree the name can be omitted.
 
-A repository's `.lmux/setup.sh` (from the new worktree) runs there before
-the agent starts, with `LMUX_TASK_NAME`, `LMUX_TASK_ROOT`,
-`LMUX_TASK_BRANCH` and `LMUX_REPO` set, but only once its exact content is
-approved (SHA-256 pinned per repository; see SECURITY.md). A failing
-script rolls the new task back. Windows, session groups, paste buffers, hooks, feed panels and
+Windows, session groups, paste buffers, hooks, feed panels and
 notifications hang off the same `lmux_app` state. One `pthread_rwlock_t`
 guards the model; read-only commands take the read lock.
 
