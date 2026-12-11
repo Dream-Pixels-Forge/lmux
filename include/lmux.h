@@ -709,6 +709,24 @@ typedef struct {
     char     resume_cmd[1024];   /* command to resume the agent */
 } lmux_agent;
 
+/* Agent state of a pane, reported by the agent's own hooks (agent.report)
+ * or inferred by the fallback heuristics. NONE until something reports. */
+typedef enum {
+    LMUX_AGENT_NONE = 0,
+    LMUX_AGENT_STARTING,   /* agent launched, no turn yet                   */
+    LMUX_AGENT_WORKING,    /* running a turn: thinking, editing, tools      */
+    LMUX_AGENT_BLOCKED,    /* waiting on the user: permission or a question */
+    LMUX_AGENT_IDLE,       /* turn finished, waiting for the next prompt    */
+    LMUX_AGENT_DONE,       /* agent session ended normally                  */
+    LMUX_AGENT_FAILED,     /* agent session ended with an error             */
+    LMUX_AGENT__COUNT
+} lmux_agent_state;
+
+/* "none", "starting", "working", "blocked", "idle", "done", "failed". */
+const char *lmux_agent_state_name(lmux_agent_state s);
+/* Parse a state name; returns false if unknown. */
+bool lmux_agent_state_parse(const char *name, lmux_agent_state *out);
+
 /* Spawn an agent process in a new pane. Returns the agent id, or 0 on failure. */
 lmux_id lmux_agent_spawn(lmux_app *app, const char *name, const char *command, lmux_id workspace_id);
 

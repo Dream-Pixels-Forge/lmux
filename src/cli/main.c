@@ -34,6 +34,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
+#include <time.h>
 
 /* Suppress format-truncation warnings in tmux translation functions.
  * The buffers are sized appropriately; GCC can't prove it at compile time. */
@@ -504,6 +505,7 @@ static char *build_json_command(int argc, char **argv) {
      * shorthand below would map `hooks` to `hooks.list` and silently ignore the
      * subcommand while still exiting 0. */
     if (argc >= 2 && (strcmp(cmd_normalized, "hooks") == 0 ||
+                      strcmp(cmd_normalized, "agent") == 0 ||
                       strcmp(cmd_normalized, "naming") == 0 ||
                       strcmp(cmd_normalized, "ssh") == 0)) {
         const char *sub = argv[1];
@@ -1062,6 +1064,66 @@ static char *build_json_command(int argc, char **argv) {
             }
         }
     }
+    /* agent.report <state> [--agent A] [--reason R] [--session S] [--pane P]
+     * [--from-stdin]: an agent hook reports its state. --from-stdin reads the
+     * hook's JSON payload and takes the reason from "message" (or "reason")
+     * and the session from "session_id" unless given as flags. */
+    else if (strcmp(cmd, "agent.report") == 0 || strcmp(cmd, "agent_report") == 0) {
+        const char *state = NULL, *agent = NULL, *reason = NULL, *session = NULL, *pane = NULL;
+        bool from_stdin = false;
+        for (int i = 1; i < argc; i++) {
+            const char *a = argv[i];
+            bool has_val = i + 1 < argc;
+            if (strcmp(a, "--agent") == 0 && has_val) agent = argv[++i];
+            else if (strcmp(a, "--reason") == 0 && has_val) reason = argv[++i];
+            else if (strcmp(a, "--session") == 0 && has_val) session = argv[++i];
+            else if (strcmp(a, "--pane") == 0 && has_val) pane = argv[++i];
+            else if (strcmp(a, "--state") == 0 && has_val) state = argv[++i];
+            else if (strcmp(a, "--from-stdin") == 0) from_stdin = true;
+            else if (a[0] != '-' && !state) state = a;
+        }
+        if (!state) return NULL;
+        static char in_reason[256], in_session[96];
+        if (from_stdin) {
+            static char payload[65536];
+            size_t n = 0;
+            ssize_t r;
+            while (n < sizeof payload - 1 &&
+                   (r = read(STDIN_FILENO, payload + n, sizeof payload - 1 - n)) > 0)
+                n += (size_t)r;
+            payload[n] = 0;
+            if (!reason && (lmux_json_extract_top_string(payload, "message", in_reason, sizeof in_reason) ||
+                            lmux_json_extract_top_string(payload, "reason", in_reason, sizeof in_reason)))
+                reason = in_reason;
+            if (!session && lmux_json_extract_top_string(payload, "session_id", in_session, sizeof in_session))
+                session = in_session;
+        }
+        const char *keys[] = {"state", "agent", "reason", "session_id", "pane_id"};
+        const char *vals[] = {state, agent, reason, session, pane};
+        for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+            if (!vals[k]) continue;
+            json_escape(vals[k], _esc, sizeof _esc);
+            int w = snprintf(args_buf + args_len, sizeof args_buf - args_len, "%s\"%s\":\"%s\"",
+                             args_len ? "," : "", keys[k], _esc);
+            if (w < 0 || (size_t)w >= sizeof args_buf - args_len) return NULL;
+            args_len += w;
+        }
+    }
+    /* agent.states [state] [--workspace W] [--pane P] */
+    else if (strcmp(cmd, "agent.states") == 0 || strcmp(cmd, "agent_states") == 0) {
+        for (int i = 1; i < argc; i++) {
+            const char *key = NULL, *val = NULL;
+            if (strcmp(argv[i], "--workspace") == 0 && i + 1 < argc) { key = "workspace_id"; val = argv[++i]; }
+            else if (strcmp(argv[i], "--pane") == 0 && i + 1 < argc) { key = "pane_id"; val = argv[++i]; }
+            else if (argv[i][0] != '-') { key = "state"; val = argv[i]; }
+            if (!key) continue;
+            json_escape(val, _esc, sizeof _esc);
+            int w = snprintf(args_buf + args_len, sizeof args_buf - args_len, "%s\"%s\":\"%s\"",
+                             args_len ? "," : "", key, _esc);
+            if (w < 0 || (size_t)w >= sizeof args_buf - args_len) return NULL;
+            args_len += w;
+        }
+    }
     /* agent.list — no args */
     else if (strcmp(cmd, "agent.list") == 0 || strcmp(cmd, "agent_list") == 0) {
         /* args: {} — args_len stays 0 */
@@ -1212,7 +1274,9 @@ static char *build_json_command(int argc, char **argv) {
         /* An agent's alert belongs to the pane it runs in (cmux-style). */
         strcmp(cmd, "notification.create") == 0 ||
         strcmp(cmd, "notification.ring.add") == 0 || strcmp(cmd, "notification.ring") == 0 ||
-        strcmp(cmd, "notification.ring.clear") == 0) {
+        strcmp(cmd, "notification.ring.clear") == 0 ||
+        /* A hook reports the state of the agent in its own pane. */
+        strcmp(cmd, "agent.report") == 0 || strcmp(cmd, "agent_report") == 0) {
         const char *env_pane = getenv("LMUX_PANE_ID");
         const char *env_sock = getenv("LMUX_SOCKET_PATH");
         bool same_daemon = env_sock && (!g_socket_path || strcmp(env_sock, g_socket_path) == 0);
@@ -1243,7 +1307,7 @@ static char *build_json_command(int argc, char **argv) {
                strcmp(cmd, "capabilities") == 0 ||
                strcmp(cmd, "session.save") == 0 ||
                strcmp(cmd, "session.restore") == 0 ||
-               strcmp(cmd, "agent.list") == 0 ||
+               strcmp(cmd, "agent.list") == 0 || strcmp(cmd, "agent.states") == 0 ||
                strcmp(cmd, "agent.hibernate") == 0 || strcmp(cmd, "agent.resume") == 0 ||
                strcmp(cmd, "agent.hibernation.status") == 0 ||
                strcmp(cmd, "notification.ring") == 0 || strcmp(cmd, "notification.ring.clear") == 0 ||
@@ -1758,6 +1822,68 @@ static int sse_stream_logs(int port, const char *token) {
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
 
+/* agent.wait <state> [--pane P] [--timeout SECS]: block until an agent (or
+ * the agent in pane P) is in <state>. Polls agent.states every 100 ms, so a
+ * change shows up well within a second. Prints the matching agent.states
+ * reply. Exit 0 when matched, 124 on timeout (like timeout(1)), 1 on error. */
+static int run_agent_wait(const char *socket_path, int argc, char **argv, bool raw_json) {
+    const char *state = NULL, *pane = NULL;
+    double timeout_s = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) state = argv[++i];
+        else if (strcmp(argv[i], "--pane") == 0 && i + 1 < argc) pane = argv[++i];
+        else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) timeout_s = atof(argv[++i]);
+        else if (argv[i][0] != '-' && !state) state = argv[i];
+        else {
+            fprintf(stderr, "lmux: agent.wait: unexpected argument: %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!state) {
+        fprintf(stderr, "usage: lmux agent wait <state> [--pane ID] [--timeout SECS]\n");
+        return 1;
+    }
+    char st[128], pn[128], req[512];
+    json_escape(state, st, sizeof st);
+    if (pane) {
+        json_escape(pane, pn, sizeof pn);
+        snprintf(req, sizeof req, "{\"cmd\":\"agent.states\",\"args\":{\"state\":\"%s\",\"pane_id\":\"%s\"}}", st, pn);
+    } else {
+        snprintf(req, sizeof req, "{\"cmd\":\"agent.states\",\"args\":{\"state\":\"%s\"}}", st);
+    }
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        int fd = connect_socket(socket_path);
+        if (fd < 0) {
+            fprintf(stderr, "lmux: is the daemon running? (socket: %s)\n", socket_path);
+            return 1;
+        }
+        char *response = send_request(fd, req);
+        close(fd);
+        if (!response) return 1;
+        if (exit_code_for_response(response) != 0) {
+            print_response(response, raw_json);
+            free(response);
+            return 1;
+        }
+        if (strstr(response, "\"agents\":[{")) {
+            print_response(response, raw_json);
+            free(response);
+            return 0;
+        }
+        free(response);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) / 1e9;
+        if (timeout_s > 0 && elapsed >= timeout_s) {
+            fprintf(stderr, "lmux: agent.wait: timed out after %.1fs waiting for %s\n", timeout_s, state);
+            return 124;
+        }
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+}
+
 static void print_usage(void) {
     printf("lmux v%s — Linux terminal for AI coding agents\n\n", LMUX_VERSION);
     printf("Usage:\n");
@@ -2068,6 +2194,13 @@ int main(int argc, char **argv) {
         free(json_request);
         return rc;
     }
+
+    /* agent.wait is client-side: it polls agent.states. */
+    if (strcmp(command, "agent.wait") == 0 || strcmp(command, "agent-wait") == 0 ||
+        strcmp(command, "agent_wait") == 0)
+        return run_agent_wait(socket_path, argc, argv, raw_json);
+    if (strcmp(command, "agent") == 0 && argc >= 2 && strcmp(argv[1], "wait") == 0)
+        return run_agent_wait(socket_path, argc - 1, argv + 1, raw_json);
 
     /* Socket commands: connect, send, receive, print. */
     char *json_request = build_json_command(argc, argv);
