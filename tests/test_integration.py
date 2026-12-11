@@ -13,6 +13,7 @@ Usage:
     python3 tests/test_integration.py TestPing # run one class
 """
 
+import datetime
 import json
 import inspect
 import os
@@ -5352,329 +5353,179 @@ class TestBrowserImport(unittest.TestCase):
 
 
 # ====================================================================
-# Calendar Integration — import .ics files into feed panels
+# Removed commands — simulated features cut in Phase 0
 # ====================================================================
 
-class TestCalendarIntegration(unittest.TestCase):
-    """Import and query calendar events from .ics files."""
+REMOVED_COMMANDS = [
+    "weather.get", "weather.set_location", "weather.refresh",
+    "cloud.vms.list", "cloud.vms.create", "cloud.vms.destroy", "cloud.vms.ssh",
+    "companion.register", "companion.status", "companion.notify",
+    "companion.unregister",
+    "team.create", "team.add", "team.remove", "team.list", "team.dispatch",
+    "team.delete",
+    "auth", "auth_status", "auth.login", "auth_login", "auth.logout",
+    "auth_logout",
+    "calendar.import", "calendar.today", "calendar.upcoming",
+    "email.import", "email.list", "email.search",
+]
+
+
+class TestRemovedCommands(unittest.TestCase):
+    """Commands that faked success (or moved to lmux-feeds) fail loudly."""
 
     @classmethod
     def setUpClass(cls):
         cls.c = _ensure_daemon()
 
-    def _create_ws(self, title=None):
-        t = title or _unique("cal-ws")
-        ws = self.c.workspace_create(t)
-        self.assertIn("id", ws)
-        return ws["id"]
+    def test_each_removed_command_answers_removed(self):
+        for cmd in REMOVED_COMMANDS:
+            with self.subTest(cmd=cmd):
+                resp = self.c.send(cmd, {"location": "x", "name": "x",
+                                         "provider": "gcp", "team_id": "t",
+                                         "task": "t", "path": "/dev/null"})
+                self.assertFalse(resp.get("ok", True), resp)
+                err = resp.get("error", {})
+                self.assertEqual(err.get("code"), "removed", resp)
+                self.assertIn("CHANGELOG.md", err.get("message", ""))
 
-    def _write_ics(self, events_text):
-        """Write a minimal ICS file and return the path."""
-        import tempfile
-        ics = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//lmux//test\n"
-        ics += events_text
-        ics += "END:VCALENDAR\n"
-        f = tempfile.NamedTemporaryFile(mode='w', suffix='.ics', delete=False)
-        f.write(ics)
-        f.close()
-        return f.name
+    def test_calendar_and_email_point_to_the_extension(self):
+        for cmd in ("calendar.import", "email.search"):
+            msg = self.c.send(cmd, {}).get("error", {}).get("message", "")
+            self.assertIn("lmux-feeds", msg)
 
-    def test_import_ics(self):
-        """Import events from .ics file."""
-        ws_id = self._create_ws()
-        ics = (
-            "BEGIN:VEVENT\nSUMMARY:Team Standup\n"
-            "DTSTART:20260907T100000Z\nDTEND:20260907T103000Z\n"
-            "DESCRIPTION:Daily standup\nEND:VEVENT\n"
-        )
-        path = self._write_ics(ics)
-        try:
-            resp = self.c.send("calendar.import", {
-                "workspace_id": ws_id, "path": path
-            })
-            self.assertTrue(resp.get("ok"), resp)
-            self.assertIn("count", resp.get("result", {}))
-            self.assertEqual(resp["result"]["count"], 1)
-        finally:
-            os.unlink(path)
+    def test_removed_commands_are_not_advertised(self):
+        names = {c.get("name") for c in self.c.send("list-commands", {})
+                 .get("result", {}).get("commands", [])}
+        self.assertFalse(names & set(REMOVED_COMMANDS), names & set(REMOVED_COMMANDS))
+        listing = json.dumps(self.c.send("help", {}))
+        for cmd in ("weather.get", "cloud.vms.create", "team.dispatch",
+                    "companion.notify", "calendar.import", "email.list"):
+            self.assertNotIn(cmd, listing)
 
-    def test_import_multiple_events(self):
-        """Import multiple events from .ics file."""
-        ws_id = self._create_ws()
-        ics = (
-            "BEGIN:VEVENT\nSUMMARY:Meeting A\n"
-            "DTSTART:20260907T140000Z\nDTEND:20260907T150000Z\nEND:VEVENT\n"
-            "BEGIN:VEVENT\nSUMMARY:Meeting B\n"
-            "DTSTART:20260908T090000Z\nDTEND:20260908T100000Z\nEND:VEVENT\n"
-            "BEGIN:VEVENT\nSUMMARY:Workshop\n"
-            "DTSTART:20260909T130000Z\nDTEND:20260909T170000Z\nEND:VEVENT\n"
-        )
-        path = self._write_ics(ics)
-        try:
-            resp = self.c.send("calendar.import", {
-                "workspace_id": ws_id, "path": path
-            })
-            self.assertTrue(resp.get("ok"), resp)
-            self.assertEqual(resp["result"]["count"], 3)
-        finally:
-            os.unlink(path)
-
-    def test_import_empty_ics(self):
-        """Import empty .ics file succeeds with count=0."""
-        path = self._write_ics("")
-        try:
-            resp = self.c.send("calendar.import", {"path": path})
-            self.assertTrue(resp.get("ok"), resp)
-            self.assertEqual(resp["result"]["count"], 0)
-        finally:
-            os.unlink(path)
-
-    def test_import_missing_path(self):
-        """Import without path fails."""
-        resp = self.c.send("calendar.import", {})
-        self.assertFalse(resp.get("ok", True))
-        self.assertIn("missing path", resp.get("error", {}).get("message", ""))
-
-    def test_import_nonexistent_file(self):
-        """Import nonexistent file fails."""
-        resp = self.c.send("calendar.import", {"path": "/tmp/no-such-file.ics"})
-        self.assertFalse(resp.get("ok", True))
-
-    def test_calendar_today(self):
-        """Query today's events."""
-        ws_id = self._create_ws()
-        from datetime import datetime, timezone
-        now = datetime.now(timezone.utc)
-        start = now.strftime("%Y%m%dT%H0000Z")
-        end = now.strftime("%Y%m%dT%H3000Z")
-        ics = (
-            f"BEGIN:VEVENT\nSUMMARY:Today Event\n"
-            f"DTSTART:{start}\nDTEND:{end}\nEND:VEVENT\n"
-        )
-        path = self._write_ics(ics)
-        try:
-            self.c.send("calendar.import", {"workspace_id": ws_id, "path": path})
-            resp = self.c.send("calendar.today", {"workspace_id": ws_id})
-            self.assertTrue(resp.get("ok"), resp)
-            self.assertIn("events", resp.get("result", {}))
-        finally:
-            os.unlink(path)
-
-    def test_calendar_upcoming(self):
-        """Query upcoming events within N days."""
-        ws_id = self._create_ws()
-        resp = self.c.send("calendar.upcoming", {"workspace_id": ws_id, "days": 7})
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("events", resp.get("result", {}))
+    def test_similar_live_commands_still_work(self):
+        """Prefix matching must not catch neighbours such as feed.* or agent.*."""
+        self.assertTrue(self.c.send("feed.panel.list", {}).get("ok"))
+        self.assertTrue(self.c.send("agent.list", {}).get("ok"))
+        self.assertTrue(self.c.send("clipboard.list", {}).get("ok"))
 
 
 # ====================================================================
-# Email Panel — import and query emails
+# lmux-feeds — the optional calendar/email extension (extensions/feeds)
 # ====================================================================
 
-class TestEmailPanel(unittest.TestCase):
-    """Import and query emails in feed panels."""
+def _load_feeds_module():
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "extensions" / "feeds" / "lmux_feeds.py"
+    spec = importlib.util.spec_from_file_location("lmux_feeds", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, path
+
+
+class TestFeedsExtension(unittest.TestCase):
+    """calendar/email moved out of the daemon into extensions/feeds."""
 
     @classmethod
     def setUpClass(cls):
         cls.c = _ensure_daemon()
+        cls.feeds, cls.script = _load_feeds_module()
+        cls.d = cls.feeds.Daemon(cls.c.socket_path)
 
-    def _create_ws(self, title=None):
-        t = title or _unique("email-ws")
-        ws = self.c.workspace_create(t)
-        self.assertIn("id", ws)
-        return ws["id"]
+    def setUp(self):
+        # Panels are shared by title; start every test from empty ones.
+        for p in self.c.send("feed.panel.list", {}).get("result", {}).get("panels", []):
+            if (p.get("title"), p.get("filter")) in (("Calendar", "event"), ("Email", "message")):
+                self.c.send("feed.panel.clear", {"panel_id": str(p["id"])})
 
-    def _write_mbox(self, emails_text):
-        """Write a minimal mbox file and return the path."""
-        import tempfile
-        f = tempfile.NamedTemporaryFile(mode='w', suffix='.mbox', delete=False)
-        f.write(emails_text)
+    def _tmp(self, text, suffix):
+        f = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8")
+        f.write(text)
         f.close()
+        self.addCleanup(os.unlink, f.name)
         return f.name
 
-    def test_import_mbox(self):
-        """Import emails from mbox file."""
-        ws_id = self._create_ws()
-        mbox = (
-            "From test@example.com Mon Sep  7 10:00:00 2026\n"
-            "Subject: Hello World\n"
-            "To: user@lmux.dev\n"
-            "Date: Mon, 07 Sep 2026 10:00:00 +0000\n"
-            "\n"
-            "This is the body of the first email.\n"
-            "\n"
-            "From alice@example.com Mon Sep  7 11:00:00 2026\n"
-            "Subject: Meeting Tomorrow\n"
-            "To: user@lmux.dev\n"
-            "Date: Mon, 07 Sep 2026 11:00:00 +0000\n"
-            "\n"
-            "Let's meet at 2pm.\n"
-            "\n"
+    def _ics(self, *events):
+        body = "".join(
+            "BEGIN:VEVENT\r\n" + "".join(f"{k}:{v}\r\n" for k, v in ev) + "END:VEVENT\r\n"
+            for ev in events)
+        return self._tmp("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + body + "END:VCALENDAR\r\n", ".ics")
+
+    def test_feed_entry_list_returns_entries(self):
+        pid = self.c.send("feed.panel.create", {"title": "probe", "filter": "x"})["result"]["panel_id"]
+        self.c.send("feed.entry.add", {"panel_id": str(pid), "text": 'a "quoted" line'})
+        res = self.c.send("feed.entry.list", {"panel_id": str(pid)})["result"]
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["entries"][0]["text"], 'a "quoted" line')
+
+    def test_calendar_import_today_and_upcoming(self):
+        today = datetime.date.today()
+        def day(n, t="T090000"):
+            return (today + datetime.timedelta(days=n)).strftime("%Y%m%d") + t
+        path = self._ics(
+            [("SUMMARY", "Standup"), ("DTSTART", day(0))],
+            [("SUMMARY", "Review"), ("DTSTART", day(3))],
+            [("SUMMARY", "Offsite"), ("DTSTART;VALUE=DATE", day(30, ""))],
+            [("SUMMARY", "Long ago"), ("DTSTART", day(-10))],
         )
-        path = self._write_mbox(mbox)
-        try:
-            resp = self.c.send("email.import", {
-                "workspace_id": ws_id, "path": path
-            })
-            self.assertTrue(resp.get("ok"), resp)
-            self.assertIn("count", resp.get("result", {}))
-            self.assertEqual(resp["result"]["count"], 2)
-        finally:
-            os.unlink(path)
+        res = self.feeds.calendar_import(self.d, path)
+        self.assertEqual(res["count"], 4)
+        today_events = self.feeds.calendar_query(self.d, 1)
+        self.assertEqual([e.split("] ", 1)[1] for e in today_events], ["Standup"])
+        week = self.feeds.calendar_query(self.d, 7)
+        self.assertEqual([e.split("] ", 1)[1] for e in week], ["Standup", "Review"])
+        self.assertEqual(len(self.feeds.calendar_query(self.d, 31)), 3)
 
-    def test_import_empty_mbox(self):
-        """Import empty mbox succeeds with count=0."""
-        path = self._write_mbox("")
-        try:
-            resp = self.c.send("email.import", {"path": path})
-            self.assertTrue(resp.get("ok"), resp)
-            self.assertEqual(resp["result"]["count"], 0)
-        finally:
-            os.unlink(path)
+    def test_calendar_folded_lines_and_escapes(self):
+        path = self._tmp(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Plan\\, then\r\n  ship\r\n"
+            "DTSTART;TZID=Europe/Paris:20261224T183000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", ".ics")
+        self.feeds.calendar_import(self.d, path)
+        lines = self.feeds.panel_entries(self.d, "Calendar", "event")
+        self.assertEqual(lines, ["[2026-12-24 18:30] Plan, then ship"])
 
-    def test_import_missing_path(self):
-        """Import without path fails."""
-        resp = self.c.send("email.import", {})
-        self.assertFalse(resp.get("ok", True))
-        self.assertIn("missing path", resp.get("error", {}).get("message", ""))
+    def test_reimport_reuses_the_panel(self):
+        path = self._ics([("SUMMARY", "One"), ("DTSTART", "20270101T100000")])
+        a = self.feeds.calendar_import(self.d, path)["panel_id"]
+        b = self.feeds.calendar_import(self.d, path)["panel_id"]
+        self.assertEqual(a, b)
 
-    def test_import_nonexistent_file(self):
-        """Import nonexistent file fails."""
-        resp = self.c.send("email.import", {"path": "/tmp/no-such.mbox"})
-        self.assertFalse(resp.get("ok", True))
-
-    def test_email_list(self):
-        """List imported emails."""
-        ws_id = self._create_ws()
+    def test_email_import_list_search(self):
         mbox = (
-            "From test@example.com Mon Sep  7 10:00:00 2026\n"
-            "Subject: Test Email\n"
-            "To: user@lmux.dev\n"
-            "\n"
-            "Body text.\n"
-            "\n"
-        )
-        path = self._write_mbox(mbox)
-        try:
-            self.c.send("email.import", {"workspace_id": ws_id, "path": path})
-            resp = self.c.send("email.list", {"workspace_id": ws_id})
-            self.assertTrue(resp.get("ok"), resp)
-            self.assertIn("emails", resp.get("result", {}))
-        finally:
-            os.unlink(path)
-
-    def test_email_search(self):
-        """Search emails by subject."""
-        ws_id = self._create_ws()
-        mbox = (
-            "From test@example.com Mon Sep  7 10:00:00 2026\n"
-            "Subject: Urgent: Server Down\n"
-            "To: user@lmux.dev\n"
-            "\n"
-            "Server is down.\n"
-            "\n"
+            "From alice@example.com Mon Sep  7 10:00:00 2026\n"
+            "From: Alice <alice@example.com>\n"
+            "Subject: =?utf-8?q?Caf=C3=A9_plans?=\n"
+            "Date: Mon, 07 Sep 2026 10:00:00 +0000\n\nbody one\n\n"
             "From bob@example.com Mon Sep  7 11:00:00 2026\n"
-            "Subject: Lunch Plans\n"
-            "To: user@lmux.dev\n"
-            "\n"
-            "Want to grab lunch?\n"
-            "\n"
+            "From: bob@example.com\nSubject: Deploy READY\n\nbody two\n"
         )
-        path = self._write_mbox(mbox)
-        try:
-            self.c.send("email.import", {"workspace_id": ws_id, "path": path})
-            resp = self.c.send("email.search", {
-                "workspace_id": ws_id, "query": "Urgent"
-            })
-            self.assertTrue(resp.get("ok"), resp)
-            self.assertIn("emails", resp.get("result", {}))
-            self.assertGreaterEqual(len(resp["result"]["emails"]), 1)
-        finally:
-            os.unlink(path)
+        res = self.feeds.email_import(self.d, self._tmp(mbox, ".mbox"))
+        self.assertEqual(res["count"], 2)
+        listing = self.feeds.panel_entries(self.d, "Email", "message")
+        self.assertEqual(len(listing), 2)
+        self.assertIn("Café plans", listing[0])
+        hits = self.feeds.email_search(self.d, "deploy ready")
+        self.assertEqual(len(hits), 1)
+        self.assertIn("bob@example.com", hits[0])
 
-    def test_import_creates_feed_panel(self):
-        """Import creates a feed panel with email entries."""
-        ws_id = self._create_ws()
-        mbox = (
-            "From test@example.com Mon Sep  7 10:00:00 2026\n"
-            "Subject: Panel Test\n"
-            "To: user@lmux.dev\n"
-            "\n"
-            "Testing panel creation.\n"
-            "\n"
-        )
-        path = self._write_mbox(mbox)
-        try:
-            resp = self.c.send("email.import", {
-                "workspace_id": ws_id, "path": path
-            })
-            self.assertTrue(resp.get("ok"), resp)
-            panel_id = resp["result"].get("panel_id")
-            self.assertIsNotNone(panel_id)
-        finally:
-            os.unlink(path)
+    def test_missing_file_is_an_error(self):
+        with self.assertRaises(self.feeds.FeedsError):
+            self.feeds.calendar_import(self.d, "/tmp/no-such-file-lmux.ics")
 
-
-# ====================================================================
-# Weather Panel — weather widget in feed panel
-# ====================================================================
-
-class TestWeatherPanel(unittest.TestCase):
-    """Weather widget that fetches and displays weather data."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.c = _ensure_daemon()
-
-    def _create_ws(self, title=None):
-        t = title or _unique("weather-ws")
-        ws = self.c.workspace_create(t)
-        self.assertIn("id", ws)
-        return ws["id"]
-
-    def test_get_weather(self):
-        """Get weather for a location."""
-        resp = self.c.send("weather.get", {"location": "London"})
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("result", resp)
-        self.assertIn("location", resp["result"])
-        self.assertEqual(resp["result"]["location"], "London")
-
-    def test_get_weather_missing_location(self):
-        """Get weather without location fails."""
-        resp = self.c.send("weather.get", {})
-        self.assertFalse(resp.get("ok", True))
-        self.assertIn("missing location", resp.get("error", {}).get("message", ""))
-
-    def test_set_location(self):
-        """Set default weather location."""
-        resp = self.c.send("weather.set_location", {"location": "New York"})
-        self.assertTrue(resp.get("ok"), resp)
-
-    def test_refresh_weather(self):
-        """Refresh weather data."""
-        ws_id = self._create_ws()
-        resp = self.c.send("weather.refresh", {"workspace_id": ws_id})
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("result", resp)
-
-    def test_weather_in_feed_panel(self):
-        """Weather data appears in feed panel."""
-        ws_id = self._create_ws()
-        resp = self.c.send("weather.get", {"location": "Tokyo"})
-        self.assertTrue(resp.get("ok"), resp)
-        panels = self.c.send("feed.panel.list", {"workspace_id": ws_id})
-        self.assertTrue(panels.get("ok"), panels)
-
-    def test_weather_status_fields(self):
-        """Weather result contains expected fields."""
-        resp = self.c.send("weather.get", {"location": "Paris"})
-        self.assertTrue(resp.get("ok"), resp)
-        result = resp["result"]
-        self.assertIn("location", result)
-        self.assertIn("temperature", result)
-        self.assertIn("condition", result)
+    def test_cli_json_output(self):
+        path = self._ics([("SUMMARY", "CLI event"),
+                          ("DTSTART", datetime.date.today().strftime("%Y%m%d") + "T120000")])
+        run = lambda *a: subprocess.run(
+            [sys.executable, str(self.script), "--socket", self.c.socket_path, "--json", *a],
+            capture_output=True, text=True, timeout=30)
+        imp = run("calendar", "import", path)
+        self.assertEqual(imp.returncode, 0, imp.stderr)
+        self.assertEqual(json.loads(imp.stdout)["count"], 1)
+        today = run("calendar", "today")
+        self.assertEqual(today.returncode, 0, today.stderr)
+        self.assertTrue(any("CLI event" in e for e in json.loads(today.stdout)["events"]))
+        bad = run("calendar", "import", "/tmp/no-such-file-lmux.ics")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("cannot open", bad.stderr)
 
 
 # ====================================================================
@@ -5854,143 +5705,6 @@ class TestPerformanceProfiling(unittest.TestCase):
 
 
 # ====================================================================
-# Cloud VM Management — SSH-based VM lifecycle
-# ====================================================================
-
-class TestCloudVMManagement(unittest.TestCase):
-    """SSH-based VM lifecycle management for cloud providers."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.c = _ensure_daemon()
-
-    def test_list_vms(self):
-        """List available VMs."""
-        resp = self.c.send("cloud.vms.list", {})
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("vms", resp.get("result", {}))
-
-    def test_list_vms_by_provider(self):
-        """List VMs filtered by provider."""
-        resp = self.c.send("cloud.vms.list", {"provider": "gcp"})
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("vms", resp.get("result", {}))
-
-    def test_create_vm(self):
-        """Create a VM."""
-        resp = self.c.send("cloud.vms.create", {
-            "provider": "gcp",
-            "name": "test-vm-1",
-            "size": "e2-medium"
-        })
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("vm_id", resp.get("result", {}))
-
-    def test_create_vm_missing_params(self):
-        """Create VM without required params fails."""
-        resp = self.c.send("cloud.vms.create", {})
-        self.assertFalse(resp.get("ok", True))
-        self.assertIn("error", resp)
-
-    def test_destroy_vm(self):
-        """Destroy a VM."""
-        # Create first to get the ID
-        resp = self.c.send("cloud.vms.create", {
-            "provider": "gcp",
-            "name": "to-destroy",
-            "size": "e2-medium"
-        })
-        vm_id = resp["result"]["vm_id"]
-        resp2 = self.c.send("cloud.vms.destroy", {"vm_id": vm_id})
-        self.assertTrue(resp2.get("ok"), resp2)
-
-    def test_destroy_vm_not_found(self):
-        """Destroy non-existent VM fails."""
-        resp = self.c.send("cloud.vms.destroy", {"vm_id": "nonexistent"})
-        self.assertFalse(resp.get("ok", True))
-
-    def test_ssh_vm(self):
-        """SSH into a VM."""
-        resp = self.c.send("cloud.vms.ssh", {"vm_id": "test-vm-1"})
-        # Should return connection info or pane ID
-        self.assertIn("ok", resp)
-
-
-# ====================================================================
-# iOS Companion — mobile remote control
-# ====================================================================
-
-class TestIOSCompanion(unittest.TestCase):
-    """Mobile remote control companion device integration."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.c = _ensure_daemon()
-
-    def test_register_companion(self):
-        """Register a companion device."""
-        resp = self.c.send("companion.register", {
-            "device_id": "ios-001",
-            "device_name": "iPhone 15",
-            "platform": "ios"
-        })
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("companion_id", resp.get("result", {}))
-
-    def test_register_missing_params(self):
-        """Register without required params fails."""
-        resp = self.c.send("companion.register", {})
-        self.assertFalse(resp.get("ok", True))
-        self.assertIn("error", resp)
-
-    def test_companion_status(self):
-        """Check companion connection status."""
-        resp = self.c.send("companion.status", {})
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("companions", resp.get("result", {}))
-
-    def test_companion_status_by_id(self):
-        """Check specific companion status."""
-        self.c.send("companion.register", {
-            "device_id": "ios-002",
-            "device_name": "iPad Pro",
-            "platform": "ios"
-        })
-        resp = self.c.send("companion.status", {"companion_id": "ios-002"})
-        self.assertTrue(resp.get("ok"), resp)
-
-    def test_notify_companion(self):
-        """Send notification to companion."""
-        self.c.send("companion.register", {
-            "device_id": "ios-003",
-            "device_name": "iPhone 15 Pro",
-            "platform": "ios"
-        })
-        resp = self.c.send("companion.notify", {
-            "companion_id": "ios-003",
-            "title": "Test Alert",
-            "message": "Hello from lmux!"
-        })
-        self.assertTrue(resp.get("ok"), resp)
-
-    def test_notify_missing_params(self):
-        """Notify without required params fails."""
-        resp = self.c.send("companion.notify", {})
-        self.assertFalse(resp.get("ok", True))
-        self.assertIn("error", resp)
-
-    def test_unregister_companion(self):
-        """Unregister a companion device."""
-        self.c.send("companion.register", {
-            "device_id": "ios-004",
-            "device_name": "iPhone SE",
-            "platform": "ios"
-        })
-        resp = self.c.send("companion.unregister", {"companion_id": "ios-004"})
-        self.assertTrue(resp.get("ok"), resp)
-
-
-# ====================================================================
 # ISS-0026 — companion least-privilege proxy + hook gate
 # ====================================================================
 
@@ -6155,93 +5869,6 @@ class TestHardeningBatch(unittest.TestCase):
         src = inspect.getsource(dc.DaemonClient.send_events)
         self.assertIn("backoff", src)
         self.assertIn("stop.wait", src)
-
-
-# ====================================================================
-# Agent Teams — multi-agent workflow orchestration
-# ====================================================================
-
-class TestAgentTeams(unittest.TestCase):
-    """Multi-agent workflow orchestration for team-based tasks."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.c = _ensure_daemon()
-
-    def test_create_team(self):
-        """Create an agent team."""
-        resp = self.c.send("team.create", {"name": "backend-team"})
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("team_id", resp.get("result", {}))
-
-    def test_create_team_missing_name(self):
-        """Create team without name fails."""
-        resp = self.c.send("team.create", {})
-        self.assertFalse(resp.get("ok", True))
-        self.assertIn("error", resp)
-
-    def test_add_agent_to_team(self):
-        """Add agent to team."""
-        resp = self.c.send("team.create", {"name": "frontend-team"})
-        team_id = resp["result"]["team_id"]
-        resp2 = self.c.send("team.add", {
-            "team_id": team_id,
-            "agent_name": "coder-1",
-            "role": "implementer"
-        })
-        self.assertTrue(resp2.get("ok"), resp2)
-
-    def test_remove_agent_from_team(self):
-        """Remove agent from team."""
-        resp = self.c.send("team.create", {"name": "test-team"})
-        team_id = resp["result"]["team_id"]
-        self.c.send("team.add", {
-            "team_id": team_id,
-            "agent_name": "tester-1",
-            "role": "tester"
-        })
-        resp2 = self.c.send("team.remove", {
-            "team_id": team_id,
-            "agent_name": "tester-1"
-        })
-        self.assertTrue(resp2.get("ok"), resp2)
-
-    def test_list_teams(self):
-        """List all teams."""
-        self.c.send("team.create", {"name": "ops-team"})
-        resp = self.c.send("team.list", {})
-        self.assertTrue(resp.get("ok"), resp)
-        self.assertIn("teams", resp.get("result", {}))
-
-    def test_list_team_members(self):
-        """List members of a team."""
-        resp = self.c.send("team.create", {"name": "design-team"})
-        team_id = resp["result"]["team_id"]
-        self.c.send("team.add", {"team_id": team_id, "agent_name": "designer-1", "role": "designer"})
-        resp2 = self.c.send("team.list", {"team_id": team_id})
-        self.assertTrue(resp2.get("ok"), resp2)
-        teams = resp2["result"]["teams"]
-        self.assertEqual(len(teams), 1)
-        self.assertIn("members", teams[0])
-
-    def test_dispatch_to_team(self):
-        """Dispatch task to team."""
-        resp = self.c.send("team.create", {"name": "dispatch-team"})
-        team_id = resp["result"]["team_id"]
-        self.c.send("team.add", {"team_id": team_id, "agent_name": "worker-1", "role": "worker"})
-        resp2 = self.c.send("team.dispatch", {
-            "team_id": team_id,
-            "task": "implement feature X"
-        })
-        self.assertTrue(resp2.get("ok"), resp2)
-        self.assertIn("dispatch_id", resp2.get("result", {}))
-
-    def test_delete_team(self):
-        """Delete a team."""
-        resp = self.c.send("team.create", {"name": "temp-team"})
-        team_id = resp["result"]["team_id"]
-        resp2 = self.c.send("team.delete", {"team_id": team_id})
-        self.assertTrue(resp2.get("ok"), resp2)
 
 
 class TestSessionRestoreConcurrency(unittest.TestCase):
