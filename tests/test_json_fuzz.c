@@ -251,6 +251,33 @@ static void test_top_level_extractors(void) {
     PASS();
 }
 
+static void test_v2_ids_keep_replies_valid(lmux_app *app) {
+    TEST("protocol v2 replies stay valid JSON for hostile ids");
+    static char longid[700];
+    memset(longid, 'a', 600); longid[600] = 0;
+    static char ctlid[520];
+    for (int i = 0; i < 250; i++) { ctlid[i * 2] = '\\'; ctlid[i * 2 + 1] = 'n'; }
+    ctlid[500] = 0;
+    const char *ids[] = { "\"x\"", "\"q\\\"uote\"", "-12", "9223372036854775807123", "[1]",
+                          "{\"a\":1}", "true", "\"\\u0001\\ud800\"", NULL };
+    static char req[2048];
+    for (int i = 0; ids[i]; i++) {
+        snprintf(req, sizeof req, "{\"v\":2,\"id\":%s,\"cmd\":\"ping\",\"args\":{}}", ids[i]);
+        char *r = lmux_dispatch_json(app, req);
+        CHECK(r && json_valid(r), "invalid reply for id %s: %s", ids[i], r ? r : "(null)");
+        CHECK(strncmp(r, "{\"v\":2", 6) == 0, "reply not v2-framed: %s", r);
+        free(r);
+    }
+    const char *bodies[] = { longid, ctlid };
+    for (int i = 0; i < 2; i++) {
+        snprintf(req, sizeof req, "{\"v\":2,\"id\":\"%s\",\"cmd\":\"ping\",\"args\":{}}", bodies[i]);
+        char *r = lmux_dispatch_json(app, req);
+        CHECK(r && json_valid(r), "invalid reply for long id: %.80s", r ? r : "(null)");
+        free(r);
+    }
+    PASS();
+}
+
 static void test_esc_ring_is_not_capped(void) {
     TEST("lmux_json_esc returns long values whole (no 4 KiB cap)");
     /* 3000 control bytes escape to 18000 bytes (\\u00XX each). */
@@ -506,6 +533,7 @@ int main(void) {
     lmux_app *app = lmux_app_new(sock);
     if (!app) { printf("FAIL: lmux_app_new\n"); return 1; }
     test_dispatch_outputs_valid_json(app);
+    test_v2_ids_keep_replies_valid(app);
     test_dispatch_random_garbage(app);
     test_every_command_replies_valid_json(app);
     lmux_app_free(app);

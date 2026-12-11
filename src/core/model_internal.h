@@ -812,6 +812,7 @@ int cmd_next_window(lmux_cmd_ctx *c);
 int cmd_previous_window(lmux_cmd_ctx *c);
 int cmd_last_window(lmux_cmd_ctx *c);
 int cmd_ping(lmux_cmd_ctx *c);
+int cmd_hello(lmux_cmd_ctx *c);
 int cmd_health_live(lmux_cmd_ctx *c);
 int cmd_health_ready(lmux_cmd_ctx *c);
 int cmd_metrics(lmux_cmd_ctx *c);

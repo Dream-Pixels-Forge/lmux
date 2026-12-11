@@ -127,6 +127,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `removed` and a pointer to the extension.
 
 ### Added
+- Protocol v2, opt-in per request: send `"v":2` and an optional `"id"`, and
+  the reply starts with the same `"v"` and `"id"`, so clients can match
+  replies to requests. Requests without `"v"` get v1 replies, unchanged.
+- `hello` handshake: the protocol versions the daemon speaks (1, 2), the
+  one picked for the client's `versions`, the daemon version and its
+  capabilities.
 - `feed.entry.list` now returns the panel's `entries` (seq, event_type,
   source, text, timestamp) as well as `count`.
 - `extensions/feeds/lmux_feeds.py`: calendar and email import and queries,

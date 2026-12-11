@@ -119,6 +119,7 @@ static const lmux_cmd_entry lmux_cmd_table[] = {
     { "refresh-client",           "Subscribe/unsubscribe control notifications", "Usage: refresh-client [-B name:what:format | -B name]\nSubscribes or unsubscribes from control notifications.\nArguments:\n  -B name:what:format  Subscribe with name, what, and format\n  -B name              Unsubscribe by name" },
     { "ping",                     "Check daemon connectivity", "Usage: ping\nChecks daemon connectivity." },
     { "help",                     "List commands", "Usage: help\nLists commands (alias for list-commands)." },
+    { "hello",                    "Protocol handshake", "Usage: hello [versions]\nReports the protocol versions the daemon speaks (1 and 2), the one chosen for this client, the daemon version and its capabilities.\nArguments:\n  versions  Versions the client speaks (JSON array, optional; e.g. [1,2])" },
     { "list-commands",            "List all available commands", "Usage: list-commands\nLists all available commands." },
 
     /* Navigation */
