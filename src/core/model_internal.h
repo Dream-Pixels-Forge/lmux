@@ -842,6 +842,7 @@ void pane_agent_note_output(lmux_pane *p);
 void pane_agent_note_input(lmux_pane *p);
 void pane_agent_note_osc(lmux_pane *p, const char *text, bool waiting);
 void pane_agent_tick(lmux_app *app, lmux_pane *p);
+lmux_pane *workspace_agent_headline(lmux_workspace *ws, int *counts);
 void lmux_pane_notify(lmux_app *app, lmux_pane *p, lmux_workspace *ws,
                       const char *text, bool waiting, const char *source);
 int cmd_health_live(lmux_cmd_ctx *c);

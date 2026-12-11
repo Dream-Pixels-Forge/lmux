@@ -74,6 +74,40 @@ void pane_agent_on_exit(lmux_app *app, lmux_pane *p, int exit_code) {
                          NULL, why, NULL);
 }
 
+/* How much a state needs the user, for picking a workspace's headline. */
+static int state_urgency(int s) {
+    switch (s) {
+    case LMUX_AGENT_BLOCKED:  return 6;
+    case LMUX_AGENT_FAILED:   return 5;
+    case LMUX_AGENT_WORKING:  return 4;
+    case LMUX_AGENT_STARTING: return 3;
+    case LMUX_AGENT_IDLE:     return 2;
+    case LMUX_AGENT_DONE:     return 1;
+    default:                  return 0;
+    }
+}
+
+/* The workspace's agent pane that most needs the user (blocked first, then
+ * failed, working, ...; the longest-waiting wins a tie), or NULL. Counts per
+ * state go to `counts` (LMUX_AGENT__COUNT entries) when given. */
+lmux_pane *workspace_agent_headline(lmux_workspace *ws, int *counts) {
+    lmux_pane *best = NULL;
+    if (counts) memset(counts, 0, sizeof(int) * LMUX_AGENT__COUNT);
+    if (!ws) return NULL;
+    for (size_t si = 0; si < ws->surfaces.len; si++) {
+        lmux_surface *sf = ws->surfaces.items[si];
+        for (size_t pi = 0; pi < sf->panes.len; pi++) {
+            lmux_pane *p = sf->panes.items[pi];
+            if (p->agent_state <= LMUX_AGENT_NONE || p->agent_state >= LMUX_AGENT__COUNT) continue;
+            if (counts) counts[p->agent_state]++;
+            int u = state_urgency(p->agent_state);
+            int bu = best ? state_urgency(best->agent_state) : -1;
+            if (u > bu || (u == bu && p->agent_since_ms < best->agent_since_ms)) best = p;
+        }
+    }
+    return best;
+}
+
 /* --- agent.report --- {state, pane_id?, agent?, reason?, session_id?}
  * Called by an agent's hooks. pane_id defaults to the focused pane, but the
  * CLI always fills it from $LMUX_PANE_ID. */

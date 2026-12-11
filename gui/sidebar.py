@@ -9,6 +9,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from daemon_client import DaemonClient
 from auth import AuthManager
+from agent_markers import attention_marker, MARKER_CLASSES
 
 # Optional feature imports with graceful fallback
 try:
@@ -82,16 +83,20 @@ class WorkspaceRow(Gtk.ListBoxRow):
         self.add(box)
         self.show_all()
 
-    def set_attention(self, unread=False, waiting=False, last_notify=""):
-        """Reflect a workspace's notification state: a dot (red while an
-        agent waits for input, orange when just unread) plus the message."""
-        self.set_unread(unread or waiting)
+    def set_attention(self, unread=False, waiting=False, last_notify="", agent=None):
+        """Reflect the workspace's agent state and notifications: a marker
+        (see attention_marker) plus a one-line preview."""
+        glyph, css, preview, tip = attention_marker(unread, waiting, last_notify, agent)
+        self._indicator.set_text(glyph)
+        self._indicator.set_tooltip_text(tip or None)
         style = self._indicator.get_style_context()
-        if waiting:
-            style.remove_class("unread-indicator")
-        self.set_waiting(waiting)
-        if (unread or waiting) and last_notify:
-            self._notify_label.set_text(last_notify)
+        for c in MARKER_CLASSES:
+            if c != css:
+                style.remove_class(c)
+        if css:
+            style.add_class(css)
+        if preview:
+            self._notify_label.set_text(preview)
             self._notify_label.show()
         else:
             self._notify_label.set_text("")
@@ -110,21 +115,6 @@ class WorkspaceRow(Gtk.ListBoxRow):
                 display_cwd = "~" + cwd[len(home):]
             parts.append(display_cwd)
         self._meta_label.set_text(" \u2022 ".join(parts))
-
-    def set_unread(self, unread):
-        self._indicator.set_text("\u25cf" if unread else "")
-        style = self._indicator.get_style_context()
-        if unread:
-            style.add_class("unread-indicator")
-        else:
-            style.remove_class("unread-indicator")
-
-    def set_waiting(self, waiting):
-        style = self._indicator.get_style_context()
-        if waiting:
-            style.add_class("waiting-indicator")
-        else:
-            style.remove_class("waiting-indicator")
 
 
 class Sidebar(Gtk.Box):
@@ -371,7 +361,8 @@ class Sidebar(Gtk.Box):
                 self._list_box.add(row)
             row.set_attention(unread=bool(ws.get("unread")),
                               waiting=bool(ws.get("waiting")),
-                              last_notify=ws.get("last_notify") or "")
+                              last_notify=ws.get("last_notify") or "",
+                              agent=ws.get("agent"))
 
         self._list_box.show_all()
 

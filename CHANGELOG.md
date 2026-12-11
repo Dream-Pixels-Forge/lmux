@@ -44,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- The sidebar's waiting marker cleared as soon as you opened the workspace,
+  while its agent was still blocked. The marker now follows the agent's
+  state: it stays until the agent moves on.
 - OSC 9/99/777 notifications printed by an agent were dropped since the
   daemon took over the ptys: nothing turned them into notifications. The
   daemon now raises them, pinned to the pane, with `"source":"osc"`.
@@ -125,6 +128,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lmux agent wait <state> [--pane N] [--timeout S]` returns as soon as an
   agent reaches it (exit 124 on timeout).
 - `lmux agent <sub>` now works as well as `lmux agent.<sub>`.
+- The sidebar shows each workspace's agent state: a red dot and the reason
+  while an agent is blocked, a cross when it failed, then working, idle
+  and done markers. `workspace.list` gains an `agent` headline (the pane
+  that most needs you, with counts per state).
 - Agents without hooks get a state too. When a known agent is a pane's
   foreground process, lmux infers working (output), blocked (it printed a
   notification and nobody has typed yet), idle (quiet) and done (it left the

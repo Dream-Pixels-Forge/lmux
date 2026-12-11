@@ -168,7 +168,14 @@ shell while the daemon is reachable; it renders the daemon's panes.
   `"source":"heuristic"`; the first hook report on a pane switches the
   fallback off for it. The pty reader only records times (it can run under
   the read lock); `pane_agent_tick()` acts on them under the write lock.
-- Not yet: the GUI sidebar showing each agent's state (rest of Phase 2).
+- **Sidebar.** `workspace.list` gives each workspace an `agent` headline:
+  the agent pane that most needs the user (blocked, then failed, working,
+  idle, done; the longest-waiting wins a tie), with counts per state. The
+  sidebar (`gui/agent_markers.py`) shows a blocked or failed agent over
+  everything else and keeps it until the agent moves on, so opening the
+  workspace (which marks its notifications read) no longer hides it.
+  Unread notifications come next, then the calmer states. It refreshes on
+  every `agent.state` event.
 
 ## Security boundary
 
