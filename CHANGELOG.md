@@ -106,6 +106,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Agent state per pane: starting, working, blocked, idle, done, failed.
+  `lmux agent report <state> [--agent NAME] [--reason TEXT] [--session ID]
+  [--from-stdin]` sets it from an agent's hooks (the pane defaults to
+  `$LMUX_PANE_ID`), and each change emits an `agent.state` event carrying
+  the previous state. The pane's exit marks a reporting agent done or
+  failed. `agent.states` lists agents with counts per state, and
+  `lmux agent wait <state> [--pane N] [--timeout S]` returns as soon as an
+  agent reaches it (exit 124 on timeout).
+- `lmux agent <sub>` now works as well as `lmux agent.<sub>`.
 - `src/core/json.c` / `include/lmux_json.h`: the shared JSON field helpers
   used by the dispatcher, server and config loader.
 - `tests/test_json_fuzz.c`: regressions plus fuzzing of the JSON layer and

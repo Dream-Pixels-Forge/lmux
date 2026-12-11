@@ -75,8 +75,9 @@ static void test_registry_commands_are_routed(void) {
     size_t count = 0;
     const lmux_cmd_entry *entries = lmux_registry_all(&count);
     /* Handled outside dispatch_command: the server answers pane.attach itself
-     * (it passes an fd over SCM_RIGHTS). */
-    static const char *outside[] = { "pane.attach", NULL };
+     * (it passes an fd over SCM_RIGHTS), and the CLI runs agent.wait by
+     * polling agent.states. */
+    static const char *outside[] = { "pane.attach", "agent.wait", NULL };
     for (size_t i = 0; i < count; i++) {
         bool skip = false;
         for (int k = 0; outside[k]; k++) skip |= strcmp(entries[i].name, outside[k]) == 0;

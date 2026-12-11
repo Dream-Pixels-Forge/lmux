@@ -669,7 +669,8 @@ void check_pane_child_exit(lmux_app *a, lmux_pane *p) {
             p->pty_fd = -1;
         }
         p->pane_died = true;
-        
+        pane_agent_on_exit(a, p, exit_code);
+
         /* Fire pane-died hook */
         hook_dispatch_simple(a, "pane-died", p->id);
         

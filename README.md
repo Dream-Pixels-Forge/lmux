@@ -156,6 +156,7 @@ make install-deb
 | Feature | Commands |
 |---------|----------|
 | **Agent hibernation** | Auto-hibernate after 300s idle; `agent.hibernate`, `agent.resume`, `agent.list` |
+| **Agent state** | Hooks report working / blocked / idle / done / failed per pane; `agent.report`, `agent.states`, `lmux agent wait blocked`, `agent.state` events |
 
 ### Productivity
 

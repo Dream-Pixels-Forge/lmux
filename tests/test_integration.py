@@ -19,6 +19,7 @@ import inspect
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -2288,7 +2289,8 @@ class TestAdvertisedCommandsAreDispatchable(unittest.TestCase):
                              timeout=30).stdout
         advertised = sorted(set(re.findall(r"^\s{2}([a-z][a-z0-9_.-]+)", out,
                                            re.M)))
-        advertised = [a for a in advertised if a != "lmux"]
+        # agent.wait runs in the CLI (it polls agent.states), not the daemon.
+        advertised = [a for a in advertised if a not in ("lmux", "agent.wait")]
         self.assertGreater(len(advertised), 50, "help parsing looks broken")
 
         client, daemon, home = _isolated_client()
@@ -7529,6 +7531,172 @@ class TestSnapshotStringDecoding(unittest.TestCase):
         finally:
             daemon.stop()
             shutil.rmtree(home, ignore_errors=True)
+
+
+# ====================================================================
+# Agent state: agent.report / agent.states / agent.wait (Phase 2)
+# ====================================================================
+
+class TestAgentState(unittest.TestCase):
+    """Hooks report an agent's state; every change is an agent.state event."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+        cls.sock = _daemon.socket_path
+
+    def _pane(self, command="/bin/sh"):
+        ws = int(self.c.workspace_create(_unique("agent-ws"))["id"])
+        res = self.c.assert_ok("surface.split", {"workspace_id": str(ws), "direction": "v",
+                                                 "command": command})
+        return ws, res["id"]
+
+    def _cli(self, *args, pane=None, stdin=None, timeout=15):
+        env = dict(os.environ)
+        env["LMUX_SOCKET_PATH"] = self.sock
+        env.pop("LMUX_PANE_ID", None)
+        if pane is not None:
+            env["LMUX_PANE_ID"] = str(pane)
+        return subprocess.run([str(_LMUX_BIN), *args], env=env, capture_output=True,
+                              text=True, timeout=timeout, input=stdin)
+
+    def _states(self, **args):
+        return self.c.assert_ok("agent.states", {k: str(v) for k, v in args.items()})
+
+    def test_report_sets_state_and_emits_event(self):
+        tap = _EventTap(self.sock)
+        try:
+            ws, pane = self._pane()
+            res = self.c.assert_ok("agent.report", {"pane_id": str(pane), "state": "working",
+                                                    "agent": "claude", "reason": "editing"})
+            self.assertEqual(res["state"], "working")
+            self.assertEqual(res["prev"], "none")
+            self.assertTrue(res["changed"])
+            d = tap.wait_for("agent.state", lambda d: d.get("pane_id") == pane)
+            self.assertIsNotNone(d)
+            self.assertEqual(d["state"], "working")
+            self.assertEqual(d["prev"], "none")
+            self.assertEqual(d["agent"], "claude")
+            self.assertEqual(d["workspace_id"], ws)
+        finally:
+            tap.close()
+
+    def test_same_state_twice_is_not_a_change(self):
+        _, pane = self._pane()
+        args = {"pane_id": str(pane), "state": "idle", "agent": "codex"}
+        self.assertTrue(self.c.assert_ok("agent.report", args)["changed"])
+        self.assertFalse(self.c.assert_ok("agent.report", args)["changed"])
+
+    def test_invalid_state_and_unknown_pane_fail(self):
+        _, pane = self._pane()
+        bad = self.c.send("agent.report", {"pane_id": str(pane), "state": "sleepy"})
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"]["code"], "invalid_params")
+        missing = self.c.send("agent.report", {"pane_id": "999999", "state": "idle"})
+        self.assertFalse(missing["ok"])
+
+    def test_states_lists_filters_and_counts(self):
+        ws, a = self._pane()
+        _, b = self._pane()
+        self.c.assert_ok("agent.report", {"pane_id": str(a), "state": "blocked",
+                                          "agent": "gemini", "reason": "needs approval"})
+        self.c.assert_ok("agent.report", {"pane_id": str(b), "state": "working", "agent": "pi"})
+        blocked = self._states(state="blocked")
+        self.assertIn(a, [x["pane_id"] for x in blocked["agents"]])
+        self.assertNotIn(b, [x["pane_id"] for x in blocked["agents"]])
+        self.assertGreaterEqual(blocked["counts"]["blocked"], 1)
+        self.assertGreaterEqual(blocked["counts"]["working"], 1)
+        mine = self._states(workspace_id=ws)["agents"]
+        self.assertEqual([x["pane_id"] for x in mine], [a])
+        self.assertEqual(mine[0]["reason"], "needs approval")
+        self.assertEqual(mine[0]["agent"], "gemini")
+        self.assertEqual([x["pane_id"] for x in self._states(pane_id=b)["agents"]], [b])
+
+    def test_cli_report_uses_pane_env_and_hook_stdin(self):
+        _, pane = self._pane()
+        hook = json.dumps({"session_id": "s-123", "hook_event_name": "Notification",
+                           "message": "Claude needs your permission to use Bash"})
+        r = self._cli("agent", "report", "blocked", "--agent", "claude", "--from-stdin",
+                      pane=pane, stdin=hook)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self._states(pane_id=pane)["agents"][0]
+        self.assertEqual(got["state"], "blocked")
+        self.assertEqual(got["session_id"], "s-123")
+        self.assertEqual(got["reason"], "Claude needs your permission to use Bash")
+
+    def test_cli_wait_returns_when_state_reached(self):
+        _, pane = self._pane()
+        self.c.assert_ok("agent.report", {"pane_id": str(pane), "state": "working"})
+        env = dict(os.environ, LMUX_SOCKET_PATH=self.sock)
+        waiter = subprocess.Popen([str(_LMUX_BIN), "agent", "wait", "blocked", "--pane", str(pane),
+                                   "--timeout", "10"], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        time.sleep(0.3)
+        self.assertIsNone(waiter.poll())
+        t0 = time.time()
+        self.c.assert_ok("agent.report", {"pane_id": str(pane), "state": "blocked"})
+        out, err = waiter.communicate(timeout=5)
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertLess(time.time() - t0, 1.0)
+        self.assertIn(str(pane), out)
+
+    def test_cli_wait_times_out(self):
+        _, pane = self._pane()
+        t0 = time.time()
+        r = self._cli("agent", "wait", "failed", "--pane", str(pane), "--timeout", "0.5")
+        self.assertEqual(r.returncode, 124, r.stderr)
+        self.assertLess(time.time() - t0, 5)
+
+    def test_fake_agent_working_blocked_idle_then_done(self):
+        """The Phase 2 gate: a scripted agent's changes arrive within 1 s each."""
+        tap = _EventTap(self.sock)
+        script = Path(tempfile.mkdtemp(prefix="lmux-fake-agent-")) / "agent.sh"
+        lmux = shlex.quote(str(_LMUX_BIN))
+        script.write_text(
+            # Each step stamps the time just before it reports, so the test
+            # can check the daemon recorded the change within a second.
+            "#!/bin/sh\n"
+            f"date +%s%N > {shlex.quote(str(script))}.working\n"
+            f"{lmux} agent report working --agent fake\n"
+            "sleep 0.4\n"
+            f"date +%s%N > {shlex.quote(str(script))}.blocked\n"
+            f"{lmux} agent report blocked --agent fake --reason 'approve rm?'\n"
+            "sleep 0.4\n"
+            f"date +%s%N > {shlex.quote(str(script))}.idle\n"
+            f"{lmux} agent report idle --agent fake\n"
+            "sleep 0.4\n"
+            "exit 0\n")
+        try:
+            _, pane = self._pane(f"/bin/sh {shlex.quote(str(script))}")
+            seen = []
+            for state in ("working", "blocked", "idle", "done"):
+                d = tap.wait_for("agent.state",
+                                 lambda d, s=state: d.get("pane_id") == pane and d.get("state") == s,
+                                 timeout=10)
+                self.assertIsNotNone(d, f"no agent.state {state} event")
+                seen.append(state)
+                stamp = Path(f"{script}.{state}")
+                if state != "done":
+                    started_ms = int(stamp.read_text().strip()) / 1e6
+                    self.assertGreaterEqual(d["since_ms"], started_ms - 50, state)
+                    self.assertLess(d["since_ms"] - started_ms, 1000, state)
+            self.assertEqual(seen, ["working", "blocked", "idle", "done"])
+        finally:
+            tap.close()
+            shutil.rmtree(script.parent, ignore_errors=True)
+
+    def test_failing_agent_ends_failed(self):
+        tap = _EventTap(self.sock)
+        try:
+            lmux = shlex.quote(str(_LMUX_BIN))
+            _, pane = self._pane(f"/bin/sh -c '{lmux} agent report working; sleep 0.3; exit 3'")
+            d = tap.wait_for("agent.state",
+                             lambda d: d.get("pane_id") == pane and d.get("state") == "failed",
+                             timeout=10)
+            self.assertIsNotNone(d)
+            self.assertIn("3", d["reason"])
+        finally:
+            tap.close()
 
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never

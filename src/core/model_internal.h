@@ -177,6 +177,14 @@ struct lmux_pane {
     long          last_activity_notify_ms;     /* when we last fired activity hook */
     long          last_silence_notify_ms;      /* when we last fired silence hook */
     /* Remain-on-exit: keep scrollback and allow respawn after child exits */
+    /* Agent state (agent.report / heuristics). agent_state is an
+     * lmux_agent_state; NONE until an agent reports. */
+    int           agent_state;
+    char          agent_name[32];       /* e.g. "claude-code"               */
+    char          agent_reason[256];    /* e.g. the permission prompt text  */
+    char          agent_session[96];    /* the agent's own session id       */
+    long          agent_since_ms;       /* wall clock of the last change    */
+
     bool          remain_on_exit;
     bool          pane_died;                   /* true when child has exited but pane kept */
     int           last_exit_code;              /* exit code of last child process */
@@ -813,6 +821,11 @@ int cmd_previous_window(lmux_cmd_ctx *c);
 int cmd_last_window(lmux_cmd_ctx *c);
 int cmd_ping(lmux_cmd_ctx *c);
 int cmd_hello(lmux_cmd_ctx *c);
+int cmd_agent_report(lmux_cmd_ctx *c);
+int cmd_agent_states(lmux_cmd_ctx *c);
+bool pane_set_agent_state(lmux_app *app, lmux_pane *p, lmux_agent_state s,
+                          const char *agent, const char *reason, const char *session);
+void pane_agent_on_exit(lmux_app *app, lmux_pane *p, int exit_code);
 int cmd_health_live(lmux_cmd_ctx *c);
 int cmd_health_ready(lmux_cmd_ctx *c);
 int cmd_metrics(lmux_cmd_ctx *c);
