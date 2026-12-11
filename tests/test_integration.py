@@ -8176,8 +8176,8 @@ class TestTasks(unittest.TestCase):
             _shutdown_isolated(daemon, home)
 
 
-class TestTaskCli(unittest.TestCase):
-    """`lmux task new/list/archive/rm/doctor` against a private daemon."""
+class _TaskCliHarness(unittest.TestCase):
+    """A private daemon, a repo and an isolated data/config dir for `lmux task`."""
 
     def setUp(self):
         self.client, self.daemon, self.home = _isolated_client()
@@ -8189,10 +8189,11 @@ class TestTaskCli(unittest.TestCase):
 
     def task(self, *args, cwd=None, check=True):
         env = dict(os.environ, LMUX_SOCKET_PATH=self.daemon.socket_path,
-                   XDG_DATA_HOME=str(self.data))
+                   XDG_DATA_HOME=str(self.data), XDG_CONFIG_HOME=str(self.data / "config"))
         env.pop("LMUX_PANE_ID", None)
         r = subprocess.run([str(_LMUX_BIN), "task", *args], cwd=cwd or self.repo, env=env,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
         if check:
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
@@ -8206,6 +8207,10 @@ class TestTaskCli(unittest.TestCase):
     def worktree_list(self):
         out = _git("worktree", "list", "--porcelain", cwd=self.repo)
         return [l[9:] for l in out.splitlines() if l.startswith("worktree ")]
+
+
+class TestTaskCli(_TaskCliHarness):
+    """`lmux task new/list/archive/rm/doctor` against a private daemon."""
 
     def test_new_creates_branch_worktree_and_workspace(self):
         sub = self.repo / "pkg"
@@ -8348,6 +8353,80 @@ class TestTaskCli(unittest.TestCase):
         self.assertEqual(list(wtdir.iterdir()), [])
         self.assertEqual(self.client.assert_ok("task.list")["tasks"], [])
         self.assertEqual(_git("branch", "--list", "lmux/*", cwd=self.repo), "")
+
+
+class TestTaskSetupScript(_TaskCliHarness):
+    """.lmux/setup.sh runs in a new worktree only once approved (by hash)."""
+
+    SCRIPT = ('#!/bin/sh\nprintf "%s|%s|%s|%s\\n" "$LMUX_TASK_NAME" "$LMUX_TASK_BRANCH" '
+              '"$LMUX_REPO" "$PWD" > .setup-ran\n')
+
+    def setUp(self):
+        super().setUp()
+        self.commit_script(self.SCRIPT)
+
+    def commit_script(self, text):
+        d = self.repo / ".lmux"
+        d.mkdir(exist_ok=True)
+        (d / "setup.sh").write_text(text)
+        _git("add", ".lmux/setup.sh", cwd=self.repo)
+        _git("commit", "-qm", "setup", cwd=self.repo)
+
+    def ran(self, t):
+        return Path(t["root"], ".setup-ran")
+
+    def test_unapproved_script_is_skipped_off_a_terminal(self):
+        r = self.task("new", "--name", "s1", "--command", "true", "--json")
+        t = json.loads(r.stdout)
+        self.assertIn("skipped .lmux/setup.sh: not approved", r.stderr)
+        self.assertFalse(self.ran(t).exists())
+
+    def test_trust_setup_runs_it_with_the_task_env_and_pins_it(self):
+        r = self.task("new", "--name", "s2", "--command", "true", "--json", "--trust-setup")
+        t = json.loads(r.stdout)
+        name, branch, repo, pwd = self.ran(t).read_text().strip().split("|")
+        self.assertEqual((name, branch, repo, pwd), ("s2", "lmux/s2", str(self.repo), t["root"]))
+        # Pinned: the next task runs it without asking.
+        t2 = json.loads(self.task("new", "--name", "s3", "--command", "true", "--json").stdout)
+        self.assertTrue(self.ran(t2).exists())
+        db = json.loads((self.data / "config" / "lmux" / "task_setup_trust.json").read_text())
+        self.assertIn(str(self.repo), db)
+        self.assertEqual(oct((self.data / "config" / "lmux" / "task_setup_trust.json")
+                             .stat().st_mode & 0o777), "0o600")
+
+    def test_a_changed_script_needs_approval_again(self):
+        self.task("trust", "--yes")
+        t = json.loads(self.task("new", "--name", "s4", "--command", "true", "--json").stdout)
+        self.assertTrue(self.ran(t).exists())
+        self.commit_script(self.SCRIPT + "echo changed\n")
+        r = self.task("new", "--name", "s5", "--command", "true", "--json")
+        self.assertIn("not approved", r.stderr)
+        self.assertFalse(self.ran(json.loads(r.stdout)).exists())
+
+    def test_no_setup_skips_an_approved_script(self):
+        self.task("trust", "--yes")
+        t = json.loads(self.task("new", "--name", "s6", "--command", "true", "--json",
+                                 "--no-setup").stdout)
+        self.assertFalse(self.ran(t).exists())
+
+    def test_a_failing_script_leaves_nothing_behind(self):
+        self.commit_script("#!/bin/sh\necho boom >&2\nexit 3\n")
+        r = self.task("new", "--name", "s7", "--command", "true", "--trust-setup", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("failed (exit 3)", r.stderr)
+        self.assertEqual(self.worktree_list(), [str(self.repo)])
+        self.assertEqual(_git("branch", "--list", "lmux/s7", cwd=self.repo), "")
+        self.assertEqual(self.client.assert_ok("task.list")["tasks"], [])
+
+    def test_trust_command_shows_pins_and_revokes(self):
+        r = self.task("trust", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("LMUX_TASK_NAME", r.stdout)      # the script is shown
+        self.assertIn("--yes", r.stderr)
+        self.assertIn("approved", self.task("trust", "--yes").stdout)
+        self.assertIn("is approved", self.task("trust").stdout)
+        self.assertIn("revoked", self.task("trust", "--revoke").stdout)
+        self.assertEqual(self.task("trust", check=False).returncode, 1)
 
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never

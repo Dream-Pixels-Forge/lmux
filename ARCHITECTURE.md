@@ -78,7 +78,13 @@ counts. `task archive` removes the worktree and keeps the branch; `task
 rm` also deletes the branch if it is merged (or with `--force`). Both
 close the workspace first and refuse uncommitted changes. `task doctor
 [--fix]` finds worktrees git still has but no task owns, tasks whose
-worktree is gone, and stray directories. Windows, session groups, paste buffers, hooks, feed panels and
+worktree is gone, and stray directories.
+
+A repository's `.lmux/setup.sh` (from the new worktree) runs there before
+the agent starts, with `LMUX_TASK_NAME`, `LMUX_TASK_ROOT`,
+`LMUX_TASK_BRANCH` and `LMUX_REPO` set, but only once its exact content is
+approved (SHA-256 pinned per repository; see SECURITY.md). A failing
+script rolls the new task back. Windows, session groups, paste buffers, hooks, feed panels and
 notifications hang off the same `lmux_app` state. One `pthread_rwlock_t`
 guards the model; read-only commands take the read lock.
 
