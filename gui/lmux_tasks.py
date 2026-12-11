@@ -9,6 +9,14 @@ whose first pane runs the agent in that worktree:
     lmux task rm fix-the-login-redirect-3f2a        # drop worktree and branch
     lmux task doctor [--fix]                        # find orphaned worktrees
     lmux task trust                                 # approve .lmux/setup.sh
+    lmux task diff [NAME] [--stat|--pane]           # changes since the task's base
+    lmux task commit [NAME] -m "message"            # commit everything in the worktree
+    lmux task push [NAME]                           # push the task's branch
+    lmux task pr [NAME] [--title T] [--draft]       # open a pull request (gh)
+    lmux task open NAME                             # switch to the task's workspace
+    lmux task status [NAME]                         # branch, changes, ports, PR and checks
+
+Inside a task's worktree (or its panes) NAME can be left out.
 
 A repository can ship .lmux/setup.sh to prepare each new worktree (install
 dependencies, copy .env from the main checkout, ...). It is code from the
@@ -341,19 +349,192 @@ def cmd_new(a) -> int:
     return 0
 
 
-def _task(name: str) -> dict:
-    return daemon("task.get", name=name)
+def _task(name: str | None) -> dict:
+    """The named task, or the one whose worktree contains the current
+    directory (so `lmux task diff` works inside a task's panes)."""
+    if name:
+        return daemon("task.get", name=name)
+    here = Path.cwd().resolve()
+    for t in daemon("task.list").get("tasks", []):
+        root = Path(t["root"]).resolve()
+        if here == root or root in here.parents:
+            return t
+    raise TaskError("not inside a task's worktree; name the task")
+
+
+def merge_base(root: Path, base: str) -> str:
+    if not base:
+        raise TaskError("the task has no recorded base")
+    return git("merge-base", base, "HEAD", cwd=root)
+
+
+def untracked(root: Path) -> list[str]:
+    out = git("ls-files", "--others", "--exclude-standard", cwd=root, check=False)
+    return [l for l in out.splitlines() if l]
+
+
+def cmd_diff(a) -> int:
+    t = _task(a.name)
+    root = Path(t["root"])
+    mb = merge_base(root, t["base"])
+    if a.pane:
+        shell = os.environ.get("SHELL") or "/bin/sh"
+        view = (f"git -c color.ui=always diff --stat {mb} && "
+                f"git -c color.ui=always diff {mb} | less -R; exec {shlex.quote(shell)}")
+        r = daemon("surface.split", workspace_id=str(t["workspace_id"]), direction="h",
+                   command=view)
+        print(f"diff of {t['name']} opened in pane {r.get('id')}")
+        return 0
+    args = ["diff"]
+    if a.stat:
+        args.append("--stat")
+    elif a.name_only:
+        args.append("--name-only")
+    args.append(mb)
+    # Let git page and colour as it would in the user's own terminal.
+    rc = subprocess.run(["git", *args], cwd=str(root)).returncode
+    new = untracked(root)
+    if new:
+        print(f"untracked ({len(new)}): " + " ".join(new[:20]) + (" …" if len(new) > 20 else ""))
+    return rc
+
+
+def cmd_commit(a) -> int:
+    t = _task(a.name)
+    root = Path(t["root"])
+    if not a.staged:
+        git("add", "--all", cwd=root)
+    staged = git("diff", "--cached", "--name-only", cwd=root)
+    if not staged:
+        raise TaskError("nothing to commit")
+    git("commit", "-q", "-m", a.message, cwd=root)
+    head = git("log", "-1", "--format=%h %s", cwd=root)
+    print(f"{t['name']}: committed {len(staged.splitlines())} file(s): {head}")
+    return 0
+
+
+def _push(t: dict, remote: str) -> None:
+    root = Path(t["root"])
+    if remote not in git("remote", cwd=root).split():
+        raise TaskError(f"no remote named {remote}; add one or pass --remote")
+    git("push", "-q", "-u", remote, t["branch"], cwd=root)
+
+
+def cmd_push(a) -> int:
+    t = _task(a.name)
+    _push(t, a.remote)
+    print(f"{t['name']}: pushed {t['branch']} to {a.remote}")
+    return 0
+
+
+def cmd_pr(a) -> int:
+    t = _task(a.name)
+    root = Path(t["root"])
+    gh = shutil.which("gh")
+    if not gh:
+        raise TaskError("the GitHub CLI (gh) is not installed")
+    base = a.base or t["base"]
+    if not base or re.fullmatch(r"[0-9a-f]{7,40}", base):
+        raise TaskError("the task started from a commit, not a branch; pass --base BRANCH")
+    if dirty_files(root) and not a.allow_dirty:
+        raise TaskError("the worktree has uncommitted changes; `lmux task commit` them first "
+                        "(or pass --allow-dirty)")
+    if not a.no_push:
+        _push(t, a.remote)
+    argv = [gh, "pr", "create", "--base", base, "--head", t["branch"]]
+    if a.title:
+        argv += ["--title", a.title, "--body", a.body or ""]
+    else:
+        argv.append("--fill")
+    if a.draft:
+        argv.append("--draft")
+    r = subprocess.run(argv, cwd=str(root))
+    return r.returncode
+
+
+def cmd_open(a) -> int:
+    t = _task(a.name)
+    daemon("workspace.select", id=str(t["workspace_id"]))
+    print(f"switched to {t['name']} (workspace {t['workspace_id']})")
+    return 0
+
+
+def pr_status(t: dict) -> dict | None:
+    """The task branch's pull request via gh, or None (no gh, no PR, offline)."""
+    gh = shutil.which("gh")
+    root = Path(t["root"])
+    if not gh or not root.exists() or not t.get("branch"):
+        return None
+    r = subprocess.run([gh, "pr", "view", t["branch"], "--json",
+                        "number,state,url,isDraft,reviewDecision,statusCheckRollup"],
+                       cwd=str(root), capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        return None
+    try:
+        pr = json.loads(r.stdout)
+    except ValueError:
+        return None
+    checks = {"passed": 0, "failed": 0, "pending": 0}
+    for c in pr.get("statusCheckRollup") or []:
+        result = (c.get("conclusion") or c.get("state") or "").upper()
+        if result in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            checks["passed"] += 1
+        elif result in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"):
+            checks["failed"] += 1
+        else:
+            checks["pending"] += 1
+    return {"number": pr.get("number"), "state": pr.get("state"), "url": pr.get("url"),
+            "draft": bool(pr.get("isDraft")), "review": pr.get("reviewDecision") or "",
+            "checks": checks}
+
+
+def pr_label(pr: dict | None) -> str:
+    if not pr:
+        return ""
+    c = pr["checks"]
+    checks = (" ✗" if c["failed"] else " …" if c["pending"] else " ✓" if c["passed"] else "")
+    kind = "draft" if pr["draft"] and pr["state"] == "OPEN" else pr["state"].lower()
+    return f" PR #{pr['number']} {kind}{checks}"
+
+
+def task_row(t: dict, with_pr: bool) -> dict:
+    root = Path(t["root"])
+    ab = ahead_behind(root, t.get("base", ""))
+    return {**t, "dirty": len(dirty_files(root)),
+            "ahead": ab[0] if ab else None, "behind": ab[1] if ab else None,
+            "pr": pr_status(t) if with_pr else None}
+
+
+def cmd_status(a) -> int:
+    r = task_row(_task(a.name), with_pr=True)
+    if a.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    ab = "" if r["ahead"] is None else f", {r['ahead']} ahead / {r['behind']} behind {r['base']}"
+    print(f"{r['name']}  ({r['title']})")
+    print(f"  branch    {r['checked_out'] or r['branch']}{ab}")
+    print(f"  worktree  {r['root']}" + ("" if r["root_exists"] else "  (missing)"))
+    print(f"  changes   {r['dirty'] or 'none'}")
+    print(f"  agent     {r.get('agent') or '-'}: {r.get('agent_state') or 'none'}"
+          + (f" ({r['agent_reason']})" if r.get("agent_reason") else ""))
+    ports = ", ".join(str(p) for p in r.get("ports") or []) or "none"
+    print(f"  ports     {ports}")
+    pr = r["pr"]
+    if pr:
+        c = pr["checks"]
+        review = f", review {pr['review'].lower().replace('_', ' ')}" if pr["review"] else ""
+        print(f"  PR        #{pr['number']} {pr['state'].lower()}{' (draft)' if pr['draft'] else ''}"
+              f"{review}: {pr['url']}")
+        print(f"  checks    {c['passed']} passed, {c['failed']} failed, {c['pending']} pending")
+    else:
+        print("  PR        none" + ("" if shutil.which("gh") else " (gh not installed)"))
+    return 0
 
 
 def cmd_list(a) -> int:
     repo = str(main_repo(a.repo)) if a.repo else None
     tasks = daemon("task.list", repo=repo).get("tasks", [])
-    rows = []
-    for t in tasks:
-        root = Path(t["root"])
-        ab = ahead_behind(root, t.get("base", ""))
-        rows.append({**t, "dirty": len(dirty_files(root)),
-                     "ahead": ab[0] if ab else None, "behind": ab[1] if ab else None})
+    rows = [task_row(t, with_pr=a.pr) for t in tasks]
     if a.json:
         print(json.dumps(rows, indent=2))
         return 0
@@ -365,7 +546,9 @@ def cmd_list(a) -> int:
         dirty = f" {r['dirty']} changed" if r["dirty"] else ""
         missing = "" if r["root_exists"] else " (worktree missing)"
         state = r.get("agent_state") or "-"
-        print(f"{r['name']:<36} {state:<8} {r['checked_out'] or r['branch']}{ab}{dirty}{missing}")
+        ports = (" :" + ",".join(str(p) for p in r["ports"])) if r.get("ports") else ""
+        print(f"{r['name']:<36} {state:<8} {r['checked_out'] or r['branch']}{ab}{dirty}"
+              f"{ports}{pr_label(r['pr'])}{missing}")
     return 0
 
 
@@ -519,8 +702,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("list", aliases=["ls"], help="tasks with branch, changes and agent state")
     p.add_argument("--repo", help="only this repository's tasks")
+    p.add_argument("--pr", action="store_true", help="also look up each branch's PR with gh")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("status", help="one task: branch, changes, agent, ports, PR and checks")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
 
     for name, func, text in (("archive", cmd_archive, "remove the worktree, keep the branch"),
                              ("rm", cmd_rm, "remove the worktree and the branch")):
@@ -535,6 +724,40 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--yes", action="store_true", help="approve without asking")
     p.add_argument("--revoke", action="store_true", help="forget the approval")
     p.set_defaults(func=cmd_trust)
+
+    p = sub.add_parser("diff", help="changes since the task's base, uncommitted included")
+    p.add_argument("name", nargs="?")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--stat", action="store_true")
+    g.add_argument("--name-only", action="store_true")
+    g.add_argument("--pane", action="store_true", help="open it in a pane of the task's workspace")
+    p.set_defaults(func=cmd_diff)
+
+    p = sub.add_parser("commit", help="commit the worktree's changes (all of them by default)")
+    p.add_argument("name", nargs="?")
+    p.add_argument("-m", "--message", required=True)
+    p.add_argument("--staged", action="store_true", help="commit only what is staged")
+    p.set_defaults(func=cmd_commit)
+
+    p = sub.add_parser("push", help="push the task's branch")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--remote", default="origin")
+    p.set_defaults(func=cmd_push)
+
+    p = sub.add_parser("pr", help="push and open a pull request with gh")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--title")
+    p.add_argument("--body")
+    p.add_argument("--base", help="target branch (default: the task's base)")
+    p.add_argument("--draft", action="store_true")
+    p.add_argument("--remote", default="origin")
+    p.add_argument("--no-push", action="store_true")
+    p.add_argument("--allow-dirty", action="store_true")
+    p.set_defaults(func=cmd_pr)
+
+    p = sub.add_parser("open", help="switch to the task's workspace")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_open)
 
     p = sub.add_parser("doctor", help="find orphaned worktrees and stale tasks")
     p.add_argument("--repo", default=".")

@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- `workspace.refresh` set every listening port on the machine as the
+  workspace's ports. Ports are now found per workspace.
 - Every workspace showed the same directory and branch (the GUI's or the
   daemon's). A workspace now reports where its focused pane actually is
   and the branch checked out there (worktrees included), updated within a
@@ -122,6 +124,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- `lmux task status [NAME]`: branch, ahead/behind, changes, agent state,
+  listening ports, and the branch's PR with its review and checks (via
+  `gh`). `task list` shows ports, and `task list --pr` the PRs.
+- Each workspace reports the TCP ports its own processes listen on
+  (`ports` in `workspace.list` and on tasks), e.g. a dev server started in
+  one of its panes.
+- Reviewing a task: `lmux task diff` (changes since its base, uncommitted
+  included; `--stat`, `--pane`), `task commit -m`, `task push`, `task pr`
+  (push, then `gh pr create`; refuses uncommitted work) and `task open`.
+  Inside a task's worktree the task name can be left out.
 - Per-repository task setup: `.lmux/setup.sh` runs in each new task's
   worktree (install dependencies, copy `.env` from the main checkout, ...)
   once you approve its exact content. lmux shows it, pins its SHA-256, and

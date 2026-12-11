@@ -586,40 +586,9 @@ void lmux_workspace_refresh(lmux_workspace *ws) {
         pclose(f);
     }
 
-    /* Listening ports via /proc/net/tcp (state 0x0A = LISTEN). */
-    char ports_buf[256] = {0};
-    FILE *tcp_f = fopen("/proc/net/tcp", "r");
-    if (tcp_f) {
-        char line[512];
-        bool first = true;
-        /* Skip header */
-        if (read_line(tcp_f, line, sizeof line)) {
-            while (read_line(tcp_f, line, sizeof line)) {
-                char *save = NULL;
-                strtok_r(line, " \t", &save);
-                char *la = strtok_r(NULL, " \t", &save);
-                if (!la) continue;
-                char *colon = strchr(la, ':');
-                if (!colon) continue;
-                unsigned int sport = (unsigned int)strtoul(colon + 1, NULL, 16);
-                strtok_r(NULL, " \t", &save);
-                char *st = strtok_r(NULL, " \t", &save);
-                if (!st) continue;
-                unsigned int state = (unsigned int)strtoul(st, NULL, 16);
-                if (state == 0x0A) {
-                    if (!first) strncat(ports_buf, ",", sizeof ports_buf - strlen(ports_buf) - 1);
-                    char p[16];
-                    snprintf(p, sizeof p, "%u", sport);
-                    strncat(ports_buf, p, sizeof ports_buf - strlen(ports_buf) - 1);
-                    first = false;
-                }
-            }
-        }
-        fclose(tcp_f);
-    }
-    if (ports_buf[0]) {
-        snprintf(ws->ports, sizeof ws->ports, "%s", ports_buf);
-    }
+    /* Ports are per workspace now: app_scan_ports() (task.c) finds the
+     * ones its panes' processes listen on. This used to list every
+     * listening port on the machine for every workspace. */
 }
 
 /* Project-type markers, mirroring _PROJECT_MARKERS in gui/auto_naming.py. */

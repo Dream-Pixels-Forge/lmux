@@ -8187,9 +8187,12 @@ class _TaskCliHarness(unittest.TestCase):
         self.data = Path(tempfile.mkdtemp(prefix="lmux-task-data-")).resolve()
         self.addCleanup(shutil.rmtree, self.data, True)
 
-    def task(self, *args, cwd=None, check=True):
+    def task(self, *args, cwd=None, check=True, env_extra=None):
         env = dict(os.environ, LMUX_SOCKET_PATH=self.daemon.socket_path,
-                   XDG_DATA_HOME=str(self.data), XDG_CONFIG_HOME=str(self.data / "config"))
+                   XDG_DATA_HOME=str(self.data), XDG_CONFIG_HOME=str(self.data / "config"),
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+                   **(env_extra or {}))
         env.pop("LMUX_PANE_ID", None)
         r = subprocess.run([str(_LMUX_BIN), "task", *args], cwd=cwd or self.repo, env=env,
                            capture_output=True, text=True, timeout=60,
@@ -8427,6 +8430,183 @@ class TestTaskSetupScript(_TaskCliHarness):
         self.assertIn("is approved", self.task("trust").stdout)
         self.assertIn("revoked", self.task("trust", "--revoke").stdout)
         self.assertEqual(self.task("trust", check=False).returncode, 1)
+class TestTaskReview(_TaskCliHarness):
+    """`lmux task diff/commit/push/pr/open`."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.new("rev")
+        self.root = Path(self.t["root"])
+
+    def test_diff_covers_commits_and_uncommitted_work(self):
+        (self.root / "a.txt").write_text("committed\n")
+        _git("add", "a.txt", cwd=self.root)
+        _git("commit", "-qm", "a", cwd=self.root)
+        (self.root / "README").write_text("changed\n")
+        (self.root / "new.txt").write_text("untracked\n")
+        out = self.task("diff", "rev", "--stat").stdout
+        self.assertIn("a.txt", out)
+        self.assertIn("README", out)
+        self.assertIn("untracked (1): new.txt", out)
+        # Inside the worktree the name can be left out.
+        names = self.task("diff", "--name-only", cwd=self.root).stdout.split()
+        self.assertEqual(sorted(n for n in names if n.endswith("txt") or n == "README")[:2],
+                         ["README", "a.txt"])
+
+    def test_diff_outside_a_task_needs_a_name(self):
+        r = self.task("diff", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("name the task", r.stderr)
+
+    def test_diff_pane_opens_in_the_task_workspace(self):
+        ws = str(self.t["workspace_id"])
+        before = len(self.client.assert_ok("pane.list", {"workspace_id": ws})["panes"])
+        self.assertIn("opened in pane", self.task("diff", "rev", "--pane").stdout)
+        after = len(self.client.assert_ok("pane.list", {"workspace_id": ws})["panes"])
+        self.assertEqual(after, before + 1)
+
+    def test_commit_takes_everything_or_only_staged(self):
+        r = self.task("commit", "rev", "-m", "nothing", check=False)
+        self.assertIn("nothing to commit", r.stderr)
+        (self.root / "x.txt").write_text("x")
+        (self.root / "y.txt").write_text("y")
+        _git("add", "x.txt", cwd=self.root)
+        self.task("commit", "rev", "-m", "only x", "--staged")
+        self.assertEqual(_git("show", "--name-only", "--format=", "HEAD", cwd=self.root), "x.txt")
+        out = self.task("commit", "-m", "the rest", cwd=self.root).stdout
+        self.assertIn("committed 1 file(s)", out)
+        self.assertEqual(_git("status", "--porcelain", cwd=self.root), "")
+
+    def _remote(self):
+        bare = Path(tempfile.mkdtemp(prefix="lmux-remote-")).resolve()
+        self.addCleanup(shutil.rmtree, bare, True)
+        _git("init", "-q", "--bare", cwd=bare)
+        _git("remote", "add", "origin", str(bare), cwd=self.repo)
+        return bare
+
+    def test_push(self):
+        r = self.task("push", "rev", check=False)
+        self.assertIn("no remote named origin", r.stderr)
+        bare = self._remote()
+        _git("commit", "-q", "--allow-empty", "-m", "w", cwd=self.root)
+        self.task("push", "rev")
+        self.assertEqual(_git("rev-parse", "lmux/rev", cwd=bare),
+                         _git("rev-parse", "HEAD", cwd=self.root))
+
+    def _fake_gh(self):
+        bindir = Path(tempfile.mkdtemp(prefix="lmux-gh-")).resolve()
+        self.addCleanup(shutil.rmtree, bindir, True)
+        log = bindir / "gh-args.json"
+        gh = bindir / "gh"
+        gh.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                      f"json.dump({{'argv': sys.argv[1:], 'cwd': os.getcwd()}}, "
+                      f"open({str(log)!r}, 'w'))\nprint('https://example.invalid/pr/1')\n")
+        gh.chmod(0o755)
+        return {"PATH": f"{bindir}:{os.environ['PATH']}"}, log
+
+    def test_pr_pushes_then_calls_gh(self):
+        bare = self._remote()
+        _git("commit", "-q", "--allow-empty", "-m", "feature", cwd=self.root)
+        env, log = self._fake_gh()
+        r = self.task("pr", "rev", "--title", "Add it", "--body", "Why", "--draft", env_extra=env)
+        self.assertIn("https://example.invalid/pr/1", r.stdout)
+        call = json.loads(log.read_text())
+        self.assertEqual(call["argv"], ["pr", "create", "--base", "main", "--head", "lmux/rev",
+                                        "--title", "Add it", "--body", "Why", "--draft"])
+        self.assertEqual(call["cwd"], str(self.root))
+        self.assertEqual(_git("rev-parse", "lmux/rev", cwd=bare),
+                         _git("rev-parse", "HEAD", cwd=self.root))
+        self.task("pr", "rev", "--no-push", env_extra=env)
+        self.assertIn("--fill", json.loads(log.read_text())["argv"])
+
+    def test_pr_refuses_uncommitted_work_and_a_commit_base(self):
+        self._remote()
+        env, log = self._fake_gh()
+        (self.root / "wip.txt").write_text("x")
+        r = self.task("pr", "rev", env_extra=env, check=False)
+        self.assertIn("uncommitted", r.stderr)
+        self.assertFalse(log.exists())
+        sha = _git("rev-parse", "HEAD", cwd=self.repo)
+        t2 = self.new("frommsha", base=sha)
+        r = self.task("pr", t2["name"], env_extra=env, check=False)
+        self.assertIn("pass --base", r.stderr)
+
+    def test_open_switches_workspace(self):
+        self.client.workspace_create(_unique("elsewhere"))
+        self.task("open", "rev")
+        cur = self.client.assert_ok("workspace.current")
+        self.assertEqual(cur.get("id"), self.t["workspace_id"])
+
+
+class TestTaskStatus(_TaskCliHarness):
+    """Ports per workspace, and `lmux task status` / `list --pr`."""
+
+    def _ws_ports(self, ws):
+        return next(w for w in self.client.assert_ok("workspace.list")["workspaces"]
+                    if w["id"] == ws)["ports"]
+
+    def test_ports_belong_to_the_workspace_whose_pane_listens(self):
+        port = _free_tcp_port()
+        # A listener outside lmux must not show up in any workspace.
+        outside = socket.socket()
+        outside.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        outside.bind(("127.0.0.1", 0))
+        outside.listen()
+        self.addCleanup(outside.close)
+        server = (f"exec {shlex.quote(sys.executable)} -m http.server {port} "
+                  "--bind 127.0.0.1")
+        t = self.new("web", command=server)
+        quiet = self.new("quiet")
+        deadline = time.time() + 10
+        while time.time() < deadline and self._ws_ports(t["workspace_id"]) != [port]:
+            time.sleep(0.3)
+        self.assertEqual(self._ws_ports(t["workspace_id"]), [port])
+        self.assertEqual(self._ws_ports(quiet["workspace_id"]), [])
+        self.assertEqual(self.client.assert_ok("task.get", {"name": "web"})["ports"], [port])
+        self.assertIn(f":{port}", self.task("list").stdout)
+        self.assertIn(f"ports     {port}", self.task("status", "web").stdout)
+        self.assertNotIn(outside.getsockname()[1], self._ws_ports(t["workspace_id"]))
+        self.task("rm", "web", "--force")
+
+    def _fake_gh(self, payload):
+        bindir = Path(tempfile.mkdtemp(prefix="lmux-gh-")).resolve()
+        self.addCleanup(shutil.rmtree, bindir, True)
+        gh = bindir / "gh"
+        gh.write_text("#!/usr/bin/env python3\nimport json, sys\n"
+                      "if sys.argv[1:3] == ['pr', 'view'] and sys.argv[3] == 'lmux/st':\n"
+                      f"    print(json.dumps({payload!r}))\n"
+                      "else:\n    sys.exit(1)\n")
+        gh.chmod(0o755)
+        return {"PATH": f"{bindir}:{os.environ['PATH']}"}
+
+    def test_status_and_list_show_the_pr_and_checks(self):
+        self.new("st")
+        self.new("nopr")
+        env = self._fake_gh({
+            "number": 42, "state": "OPEN", "url": "https://example.invalid/pr/42",
+            "isDraft": True, "reviewDecision": "REVIEW_REQUIRED",
+            "statusCheckRollup": [{"conclusion": "SUCCESS"}, {"conclusion": "FAILURE"},
+                                  {"state": "PENDING"}, {"conclusion": "SKIPPED"}]})
+        out = self.task("status", "st", env_extra=env).stdout
+        self.assertIn("#42 open (draft), review review required: https://example.invalid/pr/42", out)
+        self.assertIn("2 passed, 1 failed, 1 pending", out)
+        rows = {r["name"]: r for r in json.loads(self.task("list", "--pr", "--json",
+                                                           env_extra=env).stdout)}
+        self.assertEqual(rows["st"]["pr"]["number"], 42)
+        self.assertIsNone(rows["nopr"]["pr"])
+        listing = self.task("list", "--pr", env_extra=env).stdout
+        self.assertIn("PR #42 draft ✗", listing)
+        # Without --pr, gh is not called at all.
+        self.assertNotIn("PR #", self.task("list", env_extra=env).stdout)
+
+    def test_status_inside_the_worktree_without_a_pr(self):
+        t = self.new("plain")
+        Path(t["root"], "x").write_text("x")
+        env = self._fake_gh({})   # answers only for lmux/st: no PR for this branch
+        out = self.task("status", cwd=t["root"], env_extra=env).stdout
+        self.assertIn("plain", out)
+        self.assertIn("changes   1", out)
+        self.assertIn("PR        none", out)
 
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never
