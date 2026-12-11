@@ -167,8 +167,8 @@ bool lmux_json_extract_string(const char *json, const char *key,
     return lmux_json_decode_string(v, out, cap);
 }
 
-bool lmux_json_extract_int(const char *json, const char *key, int *out) {
-    const char *v = lmux_json_find_key(json, key);
+/* Shared by the any-depth and top-level extractors below. */
+static bool decode_int(const char *v, int *out) {
     if (!v || !out) return false;
     if (*v != '-' && (*v < '0' || *v > '9')) return false;
     errno = 0;
@@ -179,12 +179,34 @@ bool lmux_json_extract_int(const char *json, const char *key, int *out) {
     return true;
 }
 
-bool lmux_json_extract_bool(const char *json, const char *key, bool *out) {
-    const char *v = lmux_json_find_key(json, key);
+static bool decode_bool(const char *v, bool *out) {
     if (!v || !out) return false;
     if (strncmp(v, "true", 4) == 0) { *out = true; return true; }
     if (strncmp(v, "false", 5) == 0) { *out = false; return true; }
     return false;
+}
+
+bool lmux_json_extract_top_string(const char *json, const char *key,
+                                  char *out, size_t cap) {
+    const char *v = lmux_json_find_toplevel_key(json, key, NULL);
+    if (!v || *v != '"') return false;
+    return lmux_json_decode_string(v, out, cap);
+}
+
+bool lmux_json_extract_top_int(const char *json, const char *key, int *out) {
+    return decode_int(lmux_json_find_toplevel_key(json, key, NULL), out);
+}
+
+bool lmux_json_extract_top_bool(const char *json, const char *key, bool *out) {
+    return decode_bool(lmux_json_find_toplevel_key(json, key, NULL), out);
+}
+
+bool lmux_json_extract_int(const char *json, const char *key, int *out) {
+    return decode_int(lmux_json_find_key(json, key), out);
+}
+
+bool lmux_json_extract_bool(const char *json, const char *key, bool *out) {
+    return decode_bool(lmux_json_find_key(json, key), out);
 }
 
 char *lmux_json_escape(char *out, size_t cap, const char *in) {

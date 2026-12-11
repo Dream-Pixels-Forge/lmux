@@ -233,6 +233,24 @@ static void test_escape(void) {
     PASS();
 }
 
+static void test_top_level_extractors(void) {
+    TEST("top-level extractors ignore keys nested inside argument values");
+    const char *j = "{\"meta\":{\"title\":\"wrong\",\"n\":1,\"b\":true},"
+                    "\"title\":\"right\",\"n\":2,\"b\":false}";
+    char out[32] = {0};
+    int n = 0;
+    bool b = true;
+    CHECK(lmux_json_extract_top_string(j, "title", out, sizeof out) && strcmp(out, "right") == 0,
+          "top string: got '%s'", out);
+    CHECK(lmux_json_extract_top_int(j, "n", &n) && n == 2, "top int: got %d", n);
+    CHECK(lmux_json_extract_top_bool(j, "b", &b) && !b, "top bool");
+    const char *only_nested = "{\"opts\":{\"index\":3}}";
+    CHECK(!lmux_json_extract_top_int(only_nested, "index", &n), "nested-only key must not match");
+    /* The any-depth helpers are unchanged (the daemon's own reply parsing uses them). */
+    CHECK(lmux_json_extract_int(only_nested, "index", &n) && n == 3, "any-depth int");
+    PASS();
+}
+
 static void test_esc_ring_is_not_capped(void) {
     TEST("lmux_json_esc returns long values whole (no 4 KiB cap)");
     /* 3000 control bytes escape to 18000 bytes (\\u00XX each). */
@@ -472,6 +490,7 @@ int main(void) {
     test_key_inside_value_not_matched();
     test_toplevel();
     test_escape();
+    test_top_level_extractors();
     test_esc_ring_is_not_capped();
     test_esc_ring_per_thread();
     test_fuzz_extractors();

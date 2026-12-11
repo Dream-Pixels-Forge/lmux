@@ -1033,9 +1033,16 @@ char *lmux_pane_attach_json(lmux_app *app, const char *request_json, int *fd_out
         snprintf(out, 512, "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"bad request\"}}");
         return out;
     }
+    /* request_json is the whole request: the pane id is an argument, i.e. a
+     * top-level key of its "args" object (or, for older clients, of the
+     * request itself). */
     char pid[64] = {0};
-    json_extract_string(request_json, "pane_id", pid, sizeof pid);
-    if (!pid[0]) json_extract_string(request_json, "id", pid, sizeof pid);
+    const char *args = json_find_toplevel_key(request_json, "args", NULL);
+    if (args && *args == '{') {
+        json_extract_string(args, "pane_id", pid, sizeof pid);
+        if (!pid[0]) json_extract_string(args, "id", pid, sizeof pid);
+    }
+    if (!pid[0]) json_extract_string(request_json, "pane_id", pid, sizeof pid);
     if (!pid[0]) {
         snprintf(out, 512, "{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"missing pane_id\"}}");
         return out;
