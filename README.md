@@ -5,7 +5,7 @@
 <h1 align="center">lmux</h1>
 
 <p align="center">
-  <strong>Terminal multiplexer for AI coding agents — Linux-native, enterprise-grade</strong>
+  <strong>A Linux terminal multiplexer for running AI coding agents side by side</strong>
 </p>
 
 <p align="center">
@@ -19,14 +19,25 @@
 
 ## What is lmux?
 
-lmux is a modern terminal multiplexer designed for running multiple AI coding agents in parallel. It combines a **C17 core daemon** with a **GTK3/VTE GUI**, communicating over Unix domain sockets with a JSON wire protocol.
+lmux is a terminal multiplexer for Linux, built for running several CLI
+coding agents (Claude Code, Codex, OpenCode, ...) at once. A **C17 daemon**
+owns every terminal and keeps it running whether or not a window is open. A
+**GTK3/VTE GUI** and the **`lmux` CLI** are both clients of that daemon, over
+a Unix socket that speaks JSON.
 
-**Key advantages:**
-- **Linux-native** — cross-platform C core (cmux is macOS-only)
-- **Enterprise security** — path traversal prevention, rate limiting, TOCTOU protection
-- **Agent-optimized** — hibernation, teams, cloud VMs, clipboard history
-- **Tmux-compatible** — familiar commands work out of the box
-- **Embeddable** — `liblmux_core.a` static library
+- **Linux-native.** The daemon and CLI are C17. The GUI is GTK.
+- **The daemon owns the terminals.** Close the window and your agents keep
+  running; the GUI and `lmux read-screen` see the same output.
+- **Scriptable by agents.** Inside a pane, `lmux send-keys`, `lmux
+  read-screen` and `lmux surface.split` act on that pane, so an agent can
+  open and drive other panes.
+- **tmux-compatible.** tmux command names work, and `lmux -C` speaks tmux
+  control mode.
+- **Hardened socket.** Owner-only access checked with SO_PEERCRED, rate
+  limiting, path confinement, fuzzed JSON handling.
+
+lmux is young. Per-agent status (working, blocked, idle) and a worktree per
+task are on the roadmap, not in this release.
 
 ---
 
@@ -34,18 +45,19 @@ lmux is a modern terminal multiplexer designed for running multiple AI coding ag
 
 ```
 ┌──────────────────────────────────────────────────────┐
-│  lmux (CLI)              lmux-gui (Python GTK3/VTE)  │
-│  C binary                 GUI frontend               │
+│  lmux (CLI, C)            GUI (Python, GTK3 + VTE)   │
 └────────┬───────────────────────────┬─────────────────┘
-         │ Unix domain socket (JSON) │
-         ▼                           ▼
+         │ Unix socket (JSON)        │ + view pty per pane
+         ▼                           ▼   (SCM_RIGHTS)
 ┌──────────────────────────────────────────────────────┐
-│  lmuxd — Core Daemon                                 │
-│  liblmux_core.a (C17 static library)                 │
-│    ├── model.c   — workspace/surface/pane lifecycle  │
-│    ├── server.c  — UDS JSON server + auth            │
-│    ├── config.c  — configuration loader              │
-│    └── osc.c     — OSC notification parser           │
+│  lmux daemon  (liblmux_core.a, C17)                  │
+│    ├── model.c   — model + command dispatch          │
+│    ├── server.c  — socket server, SO_PEERCRED check  │
+│    ├── json.c    — request parsing, reply escaping   │
+│    ├── control.c — tmux control mode (-C)            │
+│    ├── osc.c     — OSC 9/99/777 + 133 parsing        │
+│    └── config.c  — ~/.config/lmux/config.json        │
+│  owns every pane's pty                               │
 └──────────────────────────────────────────────────────┘
 ```
 
@@ -90,17 +102,21 @@ node scripts/run.mjs
 ### CLI usage
 
 ```bash
-# Start daemon
-./build/lmux daemon --detach
+# Start the daemon (it runs in the foreground; the GUI starts one for you)
+./build/lmux daemon &
 
-# Create a workspace
-./build/lmux workspace create --name "my-project"
+# Create a workspace and list them
+./build/lmux workspace.create my-project
+./build/lmux workspace.list
 
-# List workspaces
-./build/lmux workspace list
+# Split the focused pane, type into it, read it back
+./build/lmux surface.split v
+./build/lmux send-keys 'echo hello' Enter
+./build/lmux read-screen
 
-# Show all commands
-./build/lmux help
+# Every command, and help for one
+./build/lmux list-commands
+./build/lmux surface.split --help
 ```
 
 ### GUI usage
@@ -257,19 +273,22 @@ with `invalid_params`.
 | Command | Description |
 |---------|-------------|
 | `version` | Print version |
-| `help` | Show available commands |
-| `daemon` | Run in daemon mode |
-| `daemon --detach` | Run daemon in background |
-| `workspace list` | List all workspaces |
-| `workspace create [--name <name>]` | Create workspace |
-| `workspace close <id>` | Close workspace |
-| `workspace select <id>` | Switch to workspace |
-| `workspace rename <id> <name>` | Rename workspace |
-| `surface create <workspace_id>` | Create surface (tab) |
-| `surface split <ws_id> <surf_id> [h\|v]` | Split pane |
-| `pane.create` | Create pane |
-| `notification list` | List notifications |
-| `notification clear` | Clear all |
+| `help` / `list-commands` | Show available commands |
+| `<command> --help` | Show help for one command |
+| `daemon` | Run the daemon (foreground) |
+| `workspace.list` | List workspaces |
+| `workspace.create <title>` | Create a workspace |
+| `workspace.close <id>` | Close a workspace |
+| `workspace.select <id>` | Focus a workspace |
+| `workspace.rename <id> <title>` | Rename a workspace |
+| `surface.create [ws_id] [title]` | Create a surface (tab) |
+| `surface.split <h\|v> [s_id] [ws]` | Split; inside a pane, splits that pane |
+| `pane.list` | List panes |
+| `send-keys <keys...>` | Type into a pane (`Enter`, `Tab`, `C-c` are key names) |
+| `read-screen` | Print a pane's recent output |
+| `events` | Show model events |
+| `notification.list` / `notification.clear` | List or clear notifications |
+| `-C` | tmux control mode |
 
 ---
 
@@ -394,6 +413,17 @@ python3 tests/benchmarks.py
 | **Supply chain** | None | SBOM + signing + Trivy |
 
 See [dev-notes/COMPARISON.md](dev-notes/COMPARISON.md) for detailed analysis.
+
+### Credits and inspiration
+
+- [cmux](https://github.com/manaflow-ai/cmux): lmux began as a Linux take on
+  its agent-first terminal (vertical tabs, notification rings, a socket API).
+- [herdr](https://github.com/ogulcancelik/herdr): per-pane agent states
+  (working, blocked, idle) and agents that drive the multiplexer over a
+  socket, including waiting until another agent is blocked. These are the
+  model for lmux's planned agent runtime.
+- [tmux](https://github.com/tmux/tmux): command names and the control-mode
+  protocol that lmux implements.
 
 ---
 
