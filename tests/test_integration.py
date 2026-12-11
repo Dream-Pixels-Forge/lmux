@@ -65,6 +65,24 @@ _client = None
 _test_home = None
 
 
+def _free_tcp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+# The shared daemon runs the optional HTTP log server on a free port
+# (it is off unless asked for); isolated daemons leave it off.
+HTTP_PORT = _free_tcp_port()
+
+
+def _http_url(path):
+    """URL on the shared daemon's HTTP log server, with its access token."""
+    info = _ensure_daemon().send("http.info", {}).get("result", {})
+    sep = "&" if "?" in path else "?"
+    return f"http://127.0.0.1:{HTTP_PORT}{path}{sep}token={info.get('token', '')}"
+
+
 def _ensure_daemon():
     """Start (once) the daemon shared by all test classes.
 
@@ -81,6 +99,7 @@ def _ensure_daemon():
         env = dict(os.environ)
         env["HOME"] = _test_home
         env["XDG_DATA_HOME"] = str(Path(_test_home, ".local", "share"))
+        env["LMUX_HTTP_PORT"] = str(HTTP_PORT)
         sock = f"/tmp/lmux-integration-{os.getpid()}.sock"
         _daemon = LmuxDaemon(sock, env=env)
         _client = _daemon.start(timeout=60)
@@ -110,6 +129,7 @@ def _isolated_client(home=None):
     env = dict(os.environ)
     env["HOME"] = str(home)
     env["XDG_DATA_HOME"] = str(data)
+    env.pop("LMUX_HTTP_PORT", None)
     # lmux_config_path() prefers XDG_CONFIG_HOME over HOME/.config; pin both so
     # an ambient XDG_CONFIG_HOME cannot leak the developer's real config in.
     env["XDG_CONFIG_HOME"] = str(home / ".config")
@@ -768,14 +788,14 @@ class TestHttpLogServerSecurity(unittest.TestCase):
         import urllib.request
         try:
             with urllib.request.urlopen(
-                "http://127.0.0.1:8080/api/logs", timeout=10
+                _http_url("/api/logs"), timeout=10
             ) as resp:
                 return resp.read().decode(errors="replace")
         except Exception as exc:  # noqa: BLE001 - optional service
             self.skipTest(f"HTTP log server not reachable: {exc}")
 
     def _proc_listener_ip(self):
-        """Hex IP the process listens on for port 8080, or None."""
+        """Hex IP the process listens on for HTTP_PORT, or None."""
         try:
             text = Path("/proc/net/tcp").read_text()
         except OSError:
@@ -785,17 +805,17 @@ class TestHttpLogServerSecurity(unittest.TestCase):
             if len(parts) < 2:
                 continue
             ip_hex, port_hex = parts[1].rsplit(":", 1)
-            if port_hex.upper() == "1F90" and parts[3] == "0A":
+            if port_hex.upper() == f"{HTTP_PORT:04X}" and parts[3] == "0A":
                 return ip_hex.upper()
         return None
 
     def test_listener_is_loopback_only(self):
         ip = self._proc_listener_ip()
         if ip is None:
-            self.skipTest("no TCP listener on 8080 (HTTP server not running)")
+            self.skipTest(f"no TCP listener on {HTTP_PORT} (HTTP server not running)")
         self.assertEqual(
             ip, "0100007F",
-            f"port 8080 must listen on 127.0.0.1, not {ip}",
+            f"port {HTTP_PORT} must listen on 127.0.0.1, not {ip}",
         )
 
     def test_api_logs_returns_valid_json(self):
@@ -837,7 +857,7 @@ class TestHttpLogServerSecurity(unittest.TestCase):
         import urllib.request
         try:
             with urllib.request.urlopen(
-                "http://127.0.0.1:8080/api/logs", timeout=10
+                _http_url("/api/logs"), timeout=10
             ) as resp:
                 hdrs = {k.lower(): v for k, v in resp.getheaders()}
         except Exception as exc:  # noqa: BLE001 - optional service
@@ -855,12 +875,14 @@ class TestHttpLogServerSecurity(unittest.TestCase):
         with open(self.log_file, "a") as fh:
             fh.write("before-" + marker + "\rAFTER\n")
         try:
-            s = socket.create_connection(("127.0.0.1", 8080), timeout=5)
+            s = socket.create_connection(("127.0.0.1", HTTP_PORT), timeout=5)
         except OSError as exc:
             self.skipTest(f"HTTP log server not reachable: {exc}")
         try:
             s.settimeout(4)
-            s.sendall(b"GET /api/logs/stream HTTP/1.1\r\nHost: x\r\n\r\n")
+            token = self.c.send("http.info", {})["result"]["token"]
+            s.sendall(f"GET /api/logs/stream HTTP/1.1\r\nHost: 127.0.0.1:{HTTP_PORT}\r\n"
+                      f"Authorization: Bearer {token}\r\n\r\n".encode())
             data = b""
             try:
                 while marker.encode() not in data and len(data) < 65536:
@@ -1122,7 +1144,7 @@ class TestHttpLogsLargeOutput(unittest.TestCase):
         import urllib.request
         try:
             with urllib.request.urlopen(
-                "http://127.0.0.1:8080/api/logs", timeout=10
+                _http_url("/api/logs"), timeout=10
             ) as resp:
                 body = resp.read().decode(errors="replace")
         except Exception as exc:  # noqa: BLE001 - network faults
@@ -1172,7 +1194,7 @@ class TestHttpLogsLimitTail(unittest.TestCase):
     def _get(self, query=""):
         import urllib.request
         with urllib.request.urlopen(
-            f"http://127.0.0.1:8080/api/logs{query}", timeout=10
+            _http_url(f"/api/logs{query}"), timeout=10
         ) as resp:
             return resp.read().decode(errors="replace")
 
@@ -1219,6 +1241,67 @@ class TestHttpLogsLimitTail(unittest.TestCase):
         )
 
 
+class TestHttpLogServerGate(unittest.TestCase):
+    """The HTTP log server is opt-in, needs a per-start token, and only
+    answers requests whose Host is loopback (DNS-rebinding defence)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+        cls.token = cls.c.send("http.info", {})["result"]["token"]
+
+    def _raw(self, path, host=None, auth=None):
+        host = f"127.0.0.1:{HTTP_PORT}" if host is None else host
+        req = f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+        if auth:
+            req += f"Authorization: {auth}\r\n"
+        req += "Connection: close\r\n\r\n"
+        with socket.create_connection(("127.0.0.1", HTTP_PORT), timeout=5) as s:
+            s.sendall(req.encode())
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        return data.decode(errors="replace")
+
+    def test_http_info_reports_port_and_token(self):
+        info = self.c.send("http.info", {})["result"]
+        self.assertTrue(info["enabled"])
+        self.assertEqual(info["port"], HTTP_PORT)
+        self.assertRegex(info["token"], r"^[0-9a-f]{64}$")
+        self.assertIn(f"token={info['token']}", info["url"])
+
+    def test_off_by_default(self):
+        client, daemon, home = _isolated_client()
+        try:
+            self.assertEqual(client.send("http.info", {})["result"], {"enabled": False})
+        finally:
+            _shutdown_isolated(daemon, home)
+
+    def test_missing_or_wrong_token_is_401(self):
+        self.assertIn(" 401 ", self._raw("/api/logs").split("\r\n")[0] + " ")
+        self.assertIn(" 401 ", self._raw("/api/logs?token=" + "0" * 64).split("\r\n")[0] + " ")
+        self.assertIn(" 401 ", self._raw("/", auth="Bearer nope").split("\r\n")[0] + " ")
+
+    def test_token_in_header_or_query_is_accepted(self):
+        self.assertIn(" 200 ", self._raw("/api/logs", auth=f"Bearer {self.token}").split("\r\n")[0] + " ")
+        self.assertIn(" 200 ", self._raw(f"/api/logs?limit=3&token={self.token}").split("\r\n")[0] + " ")
+
+    def test_foreign_host_is_403_even_with_token(self):
+        for host in ("evil.example", f"evil.example:{HTTP_PORT}", "127.0.0.1.evil.example", ""):
+            with self.subTest(host=host):
+                status = self._raw("/api/logs", host=host, auth=f"Bearer {self.token}").split("\r\n")[0]
+                self.assertIn(" 403 ", status + " ")
+
+    def test_loopback_host_spellings_are_accepted(self):
+        for host in ("localhost", f"localhost:{HTTP_PORT}", "127.0.0.1", f"[::1]:{HTTP_PORT}"):
+            with self.subTest(host=host):
+                status = self._raw("/api/logs", host=host, auth=f"Bearer {self.token}").split("\r\n")[0]
+                self.assertIn(" 200 ", status + " ")
+
+
 class TestLogsFollowSseEndpoint(unittest.TestCase):
     """ISS-0006: ``logs`` with ``follow:true`` must advertise the SSE
     endpoint — the CLI only streams (``sse_stream_logs``) when the
@@ -1227,15 +1310,22 @@ class TestLogsFollowSseEndpoint(unittest.TestCase):
     fell through to a one-shot print."""
 
     def test_follow_true_includes_sse_endpoint(self):
+        resp = _ensure_daemon().send("logs", {"follow": True})
+        self.assertTrue(resp.get("ok"), f"logs failed: {str(resp)[:200]}")
+        result = resp.get("result", {})
+        self.assertEqual(
+            result.get("sse_endpoint"), "/api/logs/stream",
+            "follow:true must advertise the SSE endpoint",
+        )
+        self.assertEqual(result.get("http_port"), HTTP_PORT)
+        self.assertEqual(len(result.get("http_token", "")), 64)
+
+    def test_follow_without_http_server_says_how_to_enable_it(self):
         client, daemon, home = _isolated_client()
         try:
-            resp = client.send("logs", {"follow": True})
-            self.assertTrue(resp.get("ok"), f"logs failed: {str(resp)[:200]}")
-            self.assertEqual(
-                resp.get("result", {}).get("sse_endpoint"),
-                "/api/logs/stream",
-                "follow:true must advertise the SSE endpoint",
-            )
+            result = client.send("logs", {"follow": True}).get("result", {})
+            self.assertNotIn("sse_endpoint", result)
+            self.assertIn("--http-port", result.get("follow_unavailable", ""))
         finally:
             _shutdown_isolated(daemon, home)
 
@@ -1314,7 +1404,7 @@ class TestHttpSlotRelease(unittest.TestCase):
 
     def test_40_sequential_connections_then_41st_served(self):
         import urllib.request
-        url = "http://127.0.0.1:8080/api/logs"
+        url = _http_url("/api/logs")
         served = 0
         for _ in range(40):
             try:

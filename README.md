@@ -189,6 +189,7 @@ lmux applies defense-in-depth hardening:
 | **CWD validation** | Shell injection prevention in workspace refresh |
 | **Atomic writes** | Config files use write-to-temp + rename |
 | **Structured logging** | JSON logging via `LMUX_LOG_JSON=1` |
+| **HTTP log server** | Off by default (`lmux daemon --http-port N`). Loopback only, per-start token from `lmux http.info`, `Host` must be loopback |
 
 See [SECURITY.md](SECURITY.md) for the full security policy.
 

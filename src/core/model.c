@@ -7147,10 +7147,33 @@ static char *dispatch_command(lmux_app *app, const char *cmd, const char *args_j
         json_extract_bool(args_json, "follow", &follow);
         if (follow) {
             RESULT_GROW;
-            RESULT_APPENDF(
-                ",\"sse_endpoint\":\"/api/logs/stream\"");
+            int http_port = lmux_http_server_port();
+            if (http_port > 0) {
+                RESULT_APPENDF(
+                    ",\"sse_endpoint\":\"/api/logs/stream\",\"http_port\":%d,\"http_token\":\"%s\"",
+                    http_port, lmux_http_server_token());
+            } else {
+                RESULT_APPENDF(
+                    ",\"follow_unavailable\":\"the HTTP log server is off; start the daemon with --http-port N or LMUX_HTTP_PORT=N\"");
+            }
         }
         RESULT_APPENDF( "}}");
+        goto done;
+    }
+
+    /* --- http.info --- Port and token of the optional HTTP log server.
+     * Only same-UID peers reach this socket, so this is how the owner (and
+     * nobody else) learns the token. */
+    if (strcmp(cmd, "http.info") == 0) {
+        int http_port = lmux_http_server_port();
+        if (http_port > 0) {
+            RESULT_SETF(
+                "{\"ok\":true,\"result\":{\"enabled\":true,\"port\":%d,\"token\":\"%s\","
+                "\"url\":\"http://127.0.0.1:%d/api/logs?token=%s\"}}",
+                http_port, lmux_http_server_token(), http_port, lmux_http_server_token());
+        } else {
+            RESULT_SETF("{\"ok\":true,\"result\":{\"enabled\":false}}");
+        }
         goto done;
     }
 

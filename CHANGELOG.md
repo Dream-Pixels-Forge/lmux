@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- The HTTP log server is now opt-in and authenticated. It used to start
+  with every daemon on 127.0.0.1:8080 with no access control, so any local
+  user could read the daemon's logs, a web page could read them through
+  DNS rebinding, and it took the port most dev servers use. Start it with
+  `lmux daemon --http-port N` (or `LMUX_HTTP_PORT=N`). Each request needs
+  the per-start token from `lmux http.info`, as `Authorization: Bearer` or
+  `?token=`, and a loopback `Host` header. `lmux logs --follow` gets the
+  port and token over the Unix socket and says how to enable the server
+  when it is off.
 - Command replies now JSON-escape every user-supplied string. 112 values were
   inserted raw: titles, names, paths, hosts, hook commands, config values and
   error-message fragments. One `"` in any of them made the reply invalid
