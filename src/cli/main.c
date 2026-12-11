@@ -1863,6 +1863,45 @@ static int sse_stream_logs(int port, const char *token) {
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
 
+/* Run one of the Python helpers shipped with the GUI, found next to this
+ * binary in the source tree (../gui), the Flatpak (/app/lib/lmux) or the
+ * .deb/AppImage (lib/lmux/gui): python3 -I <script> <args...> --lmux <exe>.
+ * The daemon socket goes in LMUX_SOCKET_PATH. Only returns on failure. */
+static int run_python_helper(const char *name, int argc, char **argv, const char *socket_path) {
+    char exe[1024];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) { fprintf(stderr, "lmux: cannot locate own binary\n"); return 1; }
+    exe[n] = 0;
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", exe);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0;
+    static const char *rel[] = {"../gui", "../lib/lmux", "../lib/lmux/gui", NULL};
+    static char script[1200];
+    bool found = false;
+    for (int k = 0; rel[k] && !found; k++) {
+        int w = snprintf(script, sizeof script, "%s/%s/%s", dir, rel[k], name);
+        found = w > 0 && (size_t)w < sizeof script && access(script, R_OK) == 0;
+    }
+    if (!found) { fprintf(stderr, "lmux: cannot find %s\n", name); return 1; }
+    if (socket_path) setenv("LMUX_SOCKET_PATH", socket_path, 1);
+    /* Hooks and tasks run this CLI by path. An AppImage's path is a
+     * temporary mount, so there the script uses whichever lmux is on PATH. */
+    char **av = calloc((size_t)argc + 6, sizeof *av);
+    if (!av) return 1;
+    int k = 0;
+    av[k++] = "python3";
+    av[k++] = "-I";
+    av[k++] = script;
+    for (int a = 1; a < argc; a++) av[k++] = argv[a];
+    if (!getenv("APPIMAGE")) { av[k++] = "--lmux"; av[k++] = exe; }
+    av[k] = NULL;
+    execvp("python3", av);
+    perror("lmux: failed to run python3");
+    free(av);
+    return 1;
+}
+
 /* agent.wait <state> [--pane P] [--timeout SECS]: block until an agent (or
  * the agent in pane P) is in <state>. Polls agent.states every 100 ms, so a
  * change shows up well within a second. Prints the matching agent.states
@@ -1950,6 +1989,8 @@ static void print_usage(void) {
     printf("  health.ready                       Check if daemon is ready\n");
     printf("  metrics                            Show server metrics\n");
     printf("  logs [level] [--follow] [--limit N]  Show recent logs (level: debug|info|warn|error)\n");
+    printf("  task new [PROMPT] [--repo DIR] [--agent A]  New branch + worktree + workspace\n");
+    printf("  task list|archive|rm|doctor        Manage tasks (lmux task --help)\n");
     printf("  agent-hooks status|diff|install|uninstall [AGENT...] [--yes]\n");
     printf("                                     Add lmux state hooks to Claude Code, Codex, Gemini, OpenCode, pi\n");
     printf("  control.attach                     Enter control mode (framed; use with -C)\n");
@@ -2208,43 +2249,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* agent-hooks: install lmux's state hooks into AI agents' own configs.
-     * Runs gui/agent_integrations.py, found next to this binary in the source
-     * tree, the Flatpak (/app/lib/lmux) or the .deb/AppImage (lib/lmux/gui). */
+    /* agent-hooks: install lmux's state hooks into AI agents' own configs
+     * (gui/agent_integrations.py). */
     if (strcmp(command, "agent-hooks") == 0 || strcmp(command, "agent_hooks") == 0 ||
         (strcmp(command, "agent") == 0 && argc >= 2 && strcmp(argv[1], "hooks") == 0)) {
         if (strcmp(command, "agent") == 0) { argc--; argv++; }
-        char exe[1024];
-        ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-        if (n <= 0) { fprintf(stderr, "lmux: cannot locate own binary\n"); return 1; }
-        exe[n] = 0;
-        char dir[1024];
-        snprintf(dir, sizeof dir, "%s", exe);
-        char *slash = strrchr(dir, '/');
-        if (slash) *slash = 0;
-        static const char *rel[] = {"../gui", "../lib/lmux", "../lib/lmux/gui", NULL};
-        static char script[1200];
-        bool found = false;
-        for (int k = 0; rel[k] && !found; k++) {
-            int w = snprintf(script, sizeof script, "%s/%s/agent_integrations.py", dir, rel[k]);
-            found = w > 0 && (size_t)w < sizeof script && access(script, R_OK) == 0;
-        }
-        if (!found) { fprintf(stderr, "lmux: cannot find agent_integrations.py\n"); return 1; }
-        /* Hooks run this CLI by path. An AppImage's path is a temporary mount,
-         * so there the script uses whichever lmux is on PATH instead. */
-        char **av = calloc((size_t)argc + 6, sizeof *av);
-        if (!av) return 1;
-        int k = 0;
-        av[k++] = "python3";
-        av[k++] = "-I";
-        av[k++] = script;
-        for (int a = 1; a < argc; a++) av[k++] = argv[a];
-        if (!getenv("APPIMAGE")) { av[k++] = "--lmux"; av[k++] = exe; }
-        av[k] = NULL;
-        execvp("python3", av);
-        perror("lmux: failed to run python3");
-        return 1;
+        return run_python_helper("agent_integrations.py", argc, argv, socket_path);
     }
+    /* task new|ls|archive|rm|doctor: git worktrees as tasks
+     * (gui/lmux_tasks.py). The dotted task.* commands go to the daemon. */
+    if (strcmp(command, "task") == 0 || strcmp(command, "tasks") == 0)
+        return run_python_helper("lmux_tasks.py", argc, argv, socket_path);
 
     /* Tmux compatibility layer: translate tmux commands to lmux commands. */
     if (strcmp(command, "tmux") == 0) {

@@ -122,6 +122,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- `lmux task`: run several agents on one repository without collisions.
+  `lmux task new "fix the login redirect" --agent claude` creates branch
+  `lmux/<name>` and a worktree outside the repository
+  (`$XDG_DATA_HOME/lmux/worktrees`), and opens a workspace there running
+  the agent with that prompt. `task list` shows each task's branch,
+  changes, ahead/behind and agent state; `task archive` drops the worktree
+  and keeps the branch; `task rm` drops both (an unmerged branch only with
+  `--force`); `task doctor --fix` cleans up orphaned worktrees.
 - Tasks, the daemon side of `lmux task`: `task.create` registers a git
   worktree as a task, with a workspace rooted there whose first pane runs
   the given command (the agent). `task.list`, `task.get` and `task.remove`.

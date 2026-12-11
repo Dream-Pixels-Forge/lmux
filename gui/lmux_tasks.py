@@ -1,0 +1,415 @@
+"""`lmux task`: run several agents on one repository without collisions.
+
+Each task gets its own branch and git worktree, and a workspace in lmux
+whose first pane runs the agent in that worktree:
+
+    lmux task new "fix the login redirect" --agent claude     # in a repo
+    lmux task list
+    lmux task archive fix-the-login-redirect-3f2a   # drop the worktree, keep the branch
+    lmux task rm fix-the-login-redirect-3f2a        # drop worktree and branch
+    lmux task doctor [--fix]                        # find orphaned worktrees
+
+Worktrees live under $XDG_DATA_HOME/lmux/worktrees/<repo>-<hash>/<task>, so
+they never clutter the repository or its parent directory. Git runs here,
+as the user; the daemon only keeps the registry (task.* commands).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+BRANCH_PREFIX = "lmux/"
+
+# How each agent is started with a first prompt. The pane keeps a shell
+# after the agent exits, so its output stays readable.
+AGENT_COMMANDS = {
+    "claude": ["claude"],
+    "codex": ["codex"],
+    "gemini": ["gemini", "-i"],
+    "opencode": ["opencode", "--prompt"],
+    "pi": ["pi"],
+}
+
+
+class TaskError(Exception):
+    pass
+
+
+# ── daemon ──────────────────────────────────────────────────────────
+
+def socket_path() -> str:
+    if os.environ.get("LMUX_SOCKET_PATH"):
+        return os.environ["LMUX_SOCKET_PATH"]
+    run = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return f"{run}/lmux.sock"
+
+
+def daemon(cmd: str, **args) -> dict:
+    """One request; returns its result or raises TaskError."""
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(30)
+        s.connect(socket_path())
+    except OSError as e:
+        raise TaskError(f"cannot reach the lmux daemon at {socket_path()} ({e}); "
+                        "start it with `lmux daemon`") from e
+    with s:
+        payload = {k: v for k, v in args.items() if v is not None}
+        s.sendall((json.dumps({"cmd": cmd, "args": payload}) + "\n").encode())
+        buf = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    try:
+        resp = json.loads(buf.decode() or "{}")
+    except ValueError as e:
+        raise TaskError(f"bad reply from the daemon to {cmd}") from e
+    if not resp.get("ok"):
+        err = resp.get("error") or {}
+        msg = err.get("message", err) if isinstance(err, dict) else err
+        raise TaskError(f"{cmd}: {msg}")
+    return resp.get("result") or {}
+
+
+# ── git ─────────────────────────────────────────────────────────────
+
+def git(*args: str, cwd: Path | str, check: bool = True) -> str:
+    r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise TaskError(f"git {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout.strip()
+
+
+def main_repo(path: str) -> Path:
+    """The main checkout of the repository containing `path` (also when
+    `path` is inside one of its worktrees)."""
+    try:
+        common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path)
+    except (TaskError, FileNotFoundError, NotADirectoryError) as e:
+        raise TaskError(f"{path} is not inside a git repository") from e
+    common_p = Path(common)
+    if common_p.name == ".git":
+        return common_p.parent.resolve()
+    # A bare repository, or a separate git dir: fall back to the toplevel.
+    return Path(git("rev-parse", "--show-toplevel", cwd=path)).resolve()
+
+
+def data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+
+
+def worktrees_dir(repo: Path) -> Path:
+    digest = hashlib.sha256(str(repo).encode()).hexdigest()[:8]
+    return data_home() / "lmux" / "worktrees" / f"{repo.name}-{digest}"
+
+
+def slugify(text: str, limit: int = 40) -> str:
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    slug = ""
+    for w in words:
+        nxt = f"{slug}-{w}" if slug else w
+        if len(nxt) > limit:
+            break
+        slug = nxt
+    return slug or "task"
+
+
+def branch_exists(repo: Path, branch: str) -> bool:
+    r = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                       cwd=str(repo))
+    return r.returncode == 0
+
+
+def dirty_files(root: Path) -> list[str]:
+    if not root.exists():
+        return []
+    out = git("status", "--porcelain", cwd=root, check=False)
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def ahead_behind(root: Path, base: str) -> tuple[int, int] | None:
+    if not base or not root.exists():
+        return None
+    out = git("rev-list", "--left-right", "--count", f"{base}...HEAD", cwd=root, check=False)
+    try:
+        behind, ahead = (int(x) for x in out.split())
+        return ahead, behind
+    except ValueError:
+        return None
+
+
+def lmux_worktrees(repo: Path) -> dict[Path, str]:
+    """Worktrees of `repo` that live in lmux's directory: path -> branch."""
+    out = git("worktree", "list", "--porcelain", cwd=repo, check=False)
+    mine = worktrees_dir(repo).resolve()
+    found: dict[Path, str] = {}
+    path = None
+    for line in out.splitlines() + [""]:
+        if line.startswith("worktree "):
+            path = Path(line[9:]).resolve()
+            found_branch = ""
+        elif line.startswith("branch ") and path is not None:
+            found_branch = line[7:].removeprefix("refs/heads/")
+        elif not line and path is not None:
+            if mine in path.parents:
+                found[path] = found_branch
+            path = None
+    return found
+
+
+# ── commands ────────────────────────────────────────────────────────
+
+def agent_command(agent: str | None, prompt: str, override: str | None) -> str | None:
+    if override:
+        return override
+    if not agent:
+        return None
+    base = AGENT_COMMANDS.get(agent, [agent])
+    argv = base + ([prompt] if prompt else [])
+    if not prompt and base[-1].startswith("-"):
+        argv = base[:-1]  # a prompt flag without a prompt
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    # Keep a shell in the pane once the agent exits.
+    return f"{shlex.join(argv)}; exec {shlex.quote(shell)}"
+
+
+def cmd_new(a) -> int:
+    repo = main_repo(a.repo)
+    prompt = " ".join(a.prompt).strip()
+    existing = {t["name"] for t in daemon("task.list").get("tasks", [])}
+    if a.name:
+        name = a.name
+    else:
+        name = ""
+        for _ in range(20):
+            cand = f"{slugify(a.title or prompt)}-{secrets.token_hex(2)}"
+            if cand not in existing and not branch_exists(repo, BRANCH_PREFIX + cand):
+                name = cand
+                break
+        if not name:
+            raise TaskError("could not pick a free task name; pass --name")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", name):
+        raise TaskError("--name must be 1-63 of a-z 0-9 . _ - and start with a letter or digit")
+    if name in existing:
+        raise TaskError(f"a task named {name} exists")
+    branch = a.branch or BRANCH_PREFIX + name
+    if branch_exists(repo, branch):
+        raise TaskError(f"branch {branch} exists; pass --branch or --name")
+    base = a.base or git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo)
+    if base == "HEAD":  # detached
+        base = git("rev-parse", "HEAD", cwd=repo)
+    root = worktrees_dir(repo) / name
+    if root.exists():
+        raise TaskError(f"{root} exists; run `lmux task doctor`")
+    root.parent.mkdir(parents=True, exist_ok=True)
+    git("worktree", "add", "-q", "-b", branch, str(root), base, cwd=repo)
+    try:
+        t = daemon("task.create", name=name, repo=str(repo), root=str(root), branch=branch,
+                   base=base, agent=a.agent, title=a.title or (prompt[:60] if prompt else name),
+                   command=agent_command(a.agent, prompt, a.command))
+    except TaskError:
+        # Leave nothing behind when the daemon refuses.
+        git("worktree", "remove", "--force", str(root), cwd=repo, check=False)
+        git("branch", "-D", branch, cwd=repo, check=False)
+        raise
+    if a.json:
+        print(json.dumps(t, indent=2))
+    else:
+        print(f"task {name}: branch {branch} from {base}")
+        print(f"  worktree  {root}")
+        print(f"  workspace {t.get('workspace_id')}" + (f", running {a.agent}" if a.agent else ""))
+    return 0
+
+
+def _task(name: str) -> dict:
+    return daemon("task.get", name=name)
+
+
+def cmd_list(a) -> int:
+    repo = str(main_repo(a.repo)) if a.repo else None
+    tasks = daemon("task.list", repo=repo).get("tasks", [])
+    rows = []
+    for t in tasks:
+        root = Path(t["root"])
+        ab = ahead_behind(root, t.get("base", ""))
+        rows.append({**t, "dirty": len(dirty_files(root)),
+                     "ahead": ab[0] if ab else None, "behind": ab[1] if ab else None})
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no tasks")
+        return 0
+    for r in rows:
+        ab = "" if r["ahead"] is None else f" +{r['ahead']}/-{r['behind']}"
+        dirty = f" {r['dirty']} changed" if r["dirty"] else ""
+        missing = "" if r["root_exists"] else " (worktree missing)"
+        state = r.get("agent_state") or "-"
+        print(f"{r['name']:<36} {state:<8} {r['checked_out'] or r['branch']}{ab}{dirty}{missing}")
+    return 0
+
+
+def _drop(a, delete_branch: bool) -> int:
+    t = _task(a.name)
+    repo, root, branch = Path(t["repo"] or t["root"]), Path(t["root"]), t["branch"]
+    if root.exists():
+        changed = dirty_files(root)
+        if changed and not a.force:
+            raise TaskError(f"{root} has {len(changed)} uncommitted change(s); commit them or "
+                            "pass --force to discard")
+    # Close the workspace first: its agent must not keep writing into a
+    # worktree being removed. A failed removal leaves an orphan for doctor.
+    daemon("task.remove", name=a.name)
+    if root.exists():
+        git("worktree", "remove", *(["--force"] if a.force else []), str(root),
+            cwd=repo, check=True)
+    note = ""
+    if delete_branch and branch and branch_exists(repo, branch):
+        r = subprocess.run(["git", "branch", "-D" if a.force else "-d", branch],
+                           cwd=str(repo), capture_output=True, text=True)
+        if r.returncode != 0:
+            note = (f"; kept branch {branch}: it is not merged into its upstream or HEAD "
+                    "(rerun with --force to delete it)")
+        else:
+            note = f"; deleted branch {branch}"
+    elif branch:
+        note = f"; kept branch {branch}"
+    print(f"removed task {a.name}{note}")
+    return 0
+
+
+def cmd_archive(a) -> int:
+    return _drop(a, delete_branch=False)
+
+
+def cmd_rm(a) -> int:
+    return _drop(a, delete_branch=True)
+
+
+def doctor_report(repo: Path) -> dict:
+    tasks = daemon("task.list").get("tasks", [])
+    roots = {Path(t["root"]).resolve() for t in tasks}
+    mine = lmux_worktrees(repo)
+    orphans = [{"path": str(p), "branch": b, "dirty": len(dirty_files(p))}
+               for p, b in sorted(mine.items()) if p not in roots]
+    missing = [t["name"] for t in tasks
+               if not t["root_exists"] and Path(t["repo"] or "/") == repo]
+    # Directories under lmux's worktree dir that git no longer knows.
+    strays = []
+    base = worktrees_dir(repo)
+    if base.exists():
+        for d in sorted(base.iterdir()):
+            if d.is_dir() and d.resolve() not in mine:
+                strays.append(str(d))
+    prunable = git("worktree", "prune", "--dry-run", "-v", cwd=repo, check=False)
+    return {"repo": str(repo), "orphaned_worktrees": orphans, "tasks_missing_worktree": missing,
+            "stray_directories": strays, "prunable": [l for l in prunable.splitlines() if l]}
+
+
+def cmd_doctor(a) -> int:
+    repo = main_repo(a.repo)
+    rep = doctor_report(repo)
+    problems = (rep["orphaned_worktrees"] or rep["tasks_missing_worktree"]
+                or rep["stray_directories"] or rep["prunable"])
+    if a.fix:
+        git("worktree", "prune", cwd=repo, check=False)
+        for o in rep["orphaned_worktrees"]:
+            if o["dirty"] and not a.force:
+                print(f"kept {o['path']}: {o['dirty']} uncommitted change(s) (--force to drop)")
+                continue
+            git("worktree", "remove", "--force", o["path"], cwd=repo, check=False)
+            print(f"removed orphaned worktree {o['path']} (branch {o['branch']} kept)")
+        for name in rep["tasks_missing_worktree"]:
+            daemon("task.remove", name=name)
+            print(f"forgot task {name}: its worktree is gone")
+        for d in rep["stray_directories"]:
+            p = Path(d)
+            if not any(p.iterdir()) or a.force:
+                shutil.rmtree(p, ignore_errors=True)
+                print(f"removed stray directory {d}")
+            else:
+                print(f"kept {d}: not a worktree git knows, and not empty (--force to delete)")
+        rep = doctor_report(repo)
+        problems = (rep["orphaned_worktrees"] or rep["tasks_missing_worktree"]
+                    or rep["stray_directories"] or rep["prunable"])
+    if a.json:
+        print(json.dumps(rep, indent=2))
+    elif not problems:
+        print(f"{repo}: no orphaned worktrees")
+    else:
+        for o in rep["orphaned_worktrees"]:
+            print(f"orphaned worktree {o['path']} (branch {o['branch']}, {o['dirty']} changed)")
+        for n in rep["tasks_missing_worktree"]:
+            print(f"task {n}: worktree missing")
+        for d in rep["stray_directories"]:
+            print(f"stray directory {d}")
+        for p in rep["prunable"]:
+            print(f"prunable: {p}")
+        if not a.fix:
+            print("run `lmux task doctor --fix` to clean up")
+    return 1 if problems else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="lmux task", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="action", required=True)
+
+    p = sub.add_parser("new", help="branch + worktree + workspace (+ agent)")
+    p.add_argument("prompt", nargs="*", help="first prompt for the agent")
+    p.add_argument("--repo", default=".", help="repository (default: current directory)")
+    p.add_argument("--agent", help=f"agent to start: {', '.join(AGENT_COMMANDS)} or any command name")
+    p.add_argument("--name", help="task name (default: from the prompt)")
+    p.add_argument("--title", help="workspace title")
+    p.add_argument("--base", help="branch or commit to start from (default: current HEAD)")
+    p.add_argument("--branch", help=f"branch to create (default: {BRANCH_PREFIX}<name>)")
+    p.add_argument("--command", help="command for the first pane instead of the agent")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("list", aliases=["ls"], help="tasks with branch, changes and agent state")
+    p.add_argument("--repo", help="only this repository's tasks")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    for name, func, text in (("archive", cmd_archive, "remove the worktree, keep the branch"),
+                             ("rm", cmd_rm, "remove the worktree and the branch")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("name")
+        p.add_argument("--force", action="store_true",
+                       help="discard uncommitted changes (rm: and delete an unmerged branch)")
+        p.set_defaults(func=func)
+
+    p = sub.add_parser("doctor", help="find orphaned worktrees and stale tasks")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--fix", action="store_true", help="clean up what is safe to remove")
+    p.add_argument("--force", action="store_true", help="with --fix: also drop changed worktrees")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_doctor)
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--lmux" in argv:  # added by the `lmux` launcher, after the subcommand
+        i = argv.index("--lmux")
+        del argv[i:i + 2]
+    a = ap.parse_args(argv)
+    try:
+        return a.func(a)
+    except TaskError as e:
+        print(f"lmux task: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

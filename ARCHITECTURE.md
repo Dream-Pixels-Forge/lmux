@@ -66,7 +66,19 @@ branch: `task.create` registers a worktree as a task, `task.list` /
 identity (workspace ids change on restore), and the task is saved with its
 workspace in the snapshot. The daemon never runs git for a task: creating
 and removing worktrees is the CLI's job, because a checkout can take
-seconds and dispatch holds the model lock. Windows, session groups, paste buffers, hooks, feed panels and
+seconds and dispatch holds the model lock.
+
+`lmux task` (`gui/lmux_tasks.py`, launched by the CLI like `agent-hooks`)
+does that job. `task new [PROMPT] --agent A` picks a name from the prompt,
+creates branch `lmux/<name>` from the current HEAD and a worktree under
+`$XDG_DATA_HOME/lmux/worktrees/<repo>-<hash>/<name>`, then registers it
+with `task.create`, whose pane runs the agent with the prompt and keeps a
+shell afterwards. `task list` adds uncommitted changes and ahead/behind
+counts. `task archive` removes the worktree and keeps the branch; `task
+rm` also deletes the branch if it is merged (or with `--force`). Both
+close the workspace first and refuse uncommitted changes. `task doctor
+[--fix]` finds worktrees git still has but no task owns, tasks whose
+worktree is gone, and stray directories. Windows, session groups, paste buffers, hooks, feed panels and
 notifications hang off the same `lmux_app` state. One `pthread_rwlock_t`
 guards the model; read-only commands take the read lock.
 
