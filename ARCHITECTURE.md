@@ -57,7 +57,10 @@ Panes record `split_from` / `split_dir`, so a client can rebuild the split
 tree. A pane starts in its workspace's directory. A workspace's `cwd` and
 `git_branch` follow its focused pane (read from `/proc/<pid>/cwd` and the
 repository's `HEAD` once a second, without forking; `workspace.updated` on
-change), except for a task, which stays on its worktree.
+change), except for a task, which stays on its worktree. Every 3 s the tick
+also finds the TCP ports each workspace's processes listen on (sessions of
+its panes' shells matched against LISTEN sockets in `/proc/net/tcp{,6}`),
+reported as `ports` in `workspace.list` and on tasks.
 
 **Tasks** (`src/core/task.c`) are workspaces bound to a git worktree and
 branch: `task.create` registers a worktree as a task, `task.list` /
@@ -84,7 +87,9 @@ Reviewing a task: `task diff` shows its changes against the merge base
 with its base branch, uncommitted work included (`--pane` opens that in a
 pane of the task's workspace); `task commit -m` commits everything in the
 worktree; `task push` and `task pr` push the branch and open a pull
-request with `gh pr create --base <base> --head <branch>`. Inside a task's
+request with `gh pr create --base <base> --head <branch>`. `task status`
+and `task list --pr` add the PR's state, review and checks from `gh pr
+view`; that is network, so it stays in the CLI and never in the daemon. Inside a task's
 worktree the name can be omitted.
 
 A repository's `.lmux/setup.sh` (from the new worktree) runs there before

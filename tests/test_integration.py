@@ -8539,6 +8539,77 @@ class TestTaskReview(_TaskCliHarness):
         cur = self.client.assert_ok("workspace.current")
         self.assertEqual(cur.get("id"), self.t["workspace_id"])
 
+
+class TestTaskStatus(_TaskCliHarness):
+    """Ports per workspace, and `lmux task status` / `list --pr`."""
+
+    def _ws_ports(self, ws):
+        return next(w for w in self.client.assert_ok("workspace.list")["workspaces"]
+                    if w["id"] == ws)["ports"]
+
+    def test_ports_belong_to_the_workspace_whose_pane_listens(self):
+        port = _free_tcp_port()
+        # A listener outside lmux must not show up in any workspace.
+        outside = socket.socket()
+        outside.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        outside.bind(("127.0.0.1", 0))
+        outside.listen()
+        self.addCleanup(outside.close)
+        server = (f"exec {shlex.quote(sys.executable)} -m http.server {port} "
+                  "--bind 127.0.0.1")
+        t = self.new("web", command=server)
+        quiet = self.new("quiet")
+        deadline = time.time() + 10
+        while time.time() < deadline and self._ws_ports(t["workspace_id"]) != [port]:
+            time.sleep(0.3)
+        self.assertEqual(self._ws_ports(t["workspace_id"]), [port])
+        self.assertEqual(self._ws_ports(quiet["workspace_id"]), [])
+        self.assertEqual(self.client.assert_ok("task.get", {"name": "web"})["ports"], [port])
+        self.assertIn(f":{port}", self.task("list").stdout)
+        self.assertIn(f"ports     {port}", self.task("status", "web").stdout)
+        self.assertNotIn(outside.getsockname()[1], self._ws_ports(t["workspace_id"]))
+        self.task("rm", "web", "--force")
+
+    def _fake_gh(self, payload):
+        bindir = Path(tempfile.mkdtemp(prefix="lmux-gh-")).resolve()
+        self.addCleanup(shutil.rmtree, bindir, True)
+        gh = bindir / "gh"
+        gh.write_text("#!/usr/bin/env python3\nimport json, sys\n"
+                      "if sys.argv[1:3] == ['pr', 'view'] and sys.argv[3] == 'lmux/st':\n"
+                      f"    print(json.dumps({payload!r}))\n"
+                      "else:\n    sys.exit(1)\n")
+        gh.chmod(0o755)
+        return {"PATH": f"{bindir}:{os.environ['PATH']}"}
+
+    def test_status_and_list_show_the_pr_and_checks(self):
+        self.new("st")
+        self.new("nopr")
+        env = self._fake_gh({
+            "number": 42, "state": "OPEN", "url": "https://example.invalid/pr/42",
+            "isDraft": True, "reviewDecision": "REVIEW_REQUIRED",
+            "statusCheckRollup": [{"conclusion": "SUCCESS"}, {"conclusion": "FAILURE"},
+                                  {"state": "PENDING"}, {"conclusion": "SKIPPED"}]})
+        out = self.task("status", "st", env_extra=env).stdout
+        self.assertIn("#42 open (draft), review review required: https://example.invalid/pr/42", out)
+        self.assertIn("2 passed, 1 failed, 1 pending", out)
+        rows = {r["name"]: r for r in json.loads(self.task("list", "--pr", "--json",
+                                                           env_extra=env).stdout)}
+        self.assertEqual(rows["st"]["pr"]["number"], 42)
+        self.assertIsNone(rows["nopr"]["pr"])
+        listing = self.task("list", "--pr", env_extra=env).stdout
+        self.assertIn("PR #42 draft ✗", listing)
+        # Without --pr, gh is not called at all.
+        self.assertNotIn("PR #", self.task("list", env_extra=env).stdout)
+
+    def test_status_inside_the_worktree_without_a_pr(self):
+        t = self.new("plain")
+        Path(t["root"], "x").write_text("x")
+        env = self._fake_gh({})   # answers only for lmux/st: no PR for this branch
+        out = self.task("status", cwd=t["root"], env_extra=env).stdout
+        self.assertIn("plain", out)
+        self.assertIn("changes   1", out)
+        self.assertIn("PR        none", out)
+
 if __name__ == "__main__":
     # Clean up leftover test sockets — only the dead ones (#38): never
     # unlink a socket that still answers, it may belong to a live runner.
