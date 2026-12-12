@@ -28,6 +28,11 @@ pub struct WorkspaceView {
     client: Client,
     /// Ignore our own tab changes while syncing from the daemon.
     syncing: Cell<bool>,
+    /// Which tab each pane is in, and the panes as last synced.
+    pane_surface: RefCell<HashMap<u32, u32>>,
+    last_panes: RefCell<Vec<Pane>>,
+    /// The pane shown alone in its tab (Ctrl+Shift+Z), if any.
+    zoomed: Cell<Option<u32>>,
 }
 
 impl WorkspaceView {
@@ -48,6 +53,9 @@ impl WorkspaceView {
             focused_pane: Cell::new(0),
             client,
             syncing: Cell::new(false),
+            pane_surface: RefCell::new(HashMap::new()),
+            last_panes: RefCell::new(Vec::new()),
+            zoomed: Cell::new(None),
         });
         {
             let w = Rc::downgrade(&v);
@@ -136,33 +144,31 @@ impl WorkspaceView {
             }
             keep
         });
-        // Each tab's split tree, rebuilt only when it changed.
+        *self.pane_surface.borrow_mut() = panes.iter().map(|p| (p.id, p.surface_id)).collect();
+        *self.last_panes.borrow_mut() = panes.to_vec();
+        if let Some(z) = self.zoomed.get() {
+            if !live_panes.contains(&z) {
+                self.zoomed.set(None); // the zoomed pane closed
+            }
+        }
+        // Each tab's split tree, rebuilt only when it changed. A zoomed tab
+        // keeps showing its one pane until it is unzoomed.
         self.trees.borrow_mut().retain(|id, _| live.contains(id));
         let had_focus = self.focus_in_current_tab().then(|| self.focused_pane.get());
+        let zoomed_tab =
+            self.zoomed.get().and_then(|z| self.pane_surface.borrow().get(&z).copied());
         for s in surfaces {
-            let mine: Vec<&Pane> = panes.iter().filter(|p| p.surface_id == s.id).collect();
-            let tree = layout::build(&mine);
-            if self.trees.borrow().get(&s.id) == Some(&tree) {
+            if Some(s.id) == zoomed_tab {
                 continue;
             }
-            let Some(page) = self.pages.borrow().get(&s.id).cloned() else { continue };
-            let holder: gtk::Box = page.child().downcast().expect("tab holder");
-            let widget = match &tree {
-                Some(t) => self.widget_for(t),
-                None => adw::StatusPage::builder().title("No panes").build().upcast(),
-            };
-            while let Some(c) = holder.first_child() {
-                holder.remove(&c);
-            }
-            widget.set_vexpand(true);
-            holder.append(&widget);
-            self.trees.borrow_mut().insert(s.id, tree);
+            self.rebuild_tab(s.id, false);
         }
         // A rebuild moved the focused terminal: give it its focus back.
         if let Some(p) = had_focus.filter(|p| *p != 0 && self.terminals.borrow().contains_key(p)) {
             if !self.focus_in_current_tab() {
                 self.focus_pane(p);
             }
+            self.refocus_when_mapped(p);
         }
         // Focus the daemon's focused pane on first show, and whenever the
         // keyboard focus is not inside the shown tab (its pane closed, the
@@ -174,9 +180,68 @@ impl WorkspaceView {
                 .or_else(|| panes.iter().find(|p| Some(p.surface_id) == self.current_surface()));
             if let Some(p) = focus {
                 self.focus_pane(p.id);
+                self.refocus_when_mapped(p.id);
             }
         }
         self.syncing.set(false);
+    }
+
+    /// Put tab `sid`'s split tree on screen (only if it changed, unless
+    /// `force`).
+    fn rebuild_tab(self: &Rc<Self>, sid: u32, force: bool) {
+        let tree = {
+            let panes = self.last_panes.borrow();
+            let mine: Vec<&Pane> = panes.iter().filter(|p| p.surface_id == sid).collect();
+            layout::build(&mine)
+        };
+        if !force && self.trees.borrow().get(&sid) == Some(&tree) {
+            return;
+        }
+        let Some(page) = self.pages.borrow().get(&sid).cloned() else { return };
+        let widget = match &tree {
+            Some(t) => self.widget_for(t),
+            None => adw::StatusPage::builder().title("No panes").build().upcast(),
+        };
+        set_holder(&page, &widget);
+        self.trees.borrow_mut().insert(sid, tree);
+    }
+
+    /// Show the focused pane alone in its tab, or the whole tab again.
+    pub fn toggle_zoom(self: &Rc<Self>) {
+        let Some(sid) = self.current_surface() else { return };
+        if self.zoomed.take().is_some() {
+            self.rebuild_tab(sid, true);
+        } else {
+            let pane = self.focused_pane.get();
+            if pane == 0 || self.pane_surface.borrow().get(&pane) != Some(&sid) {
+                return;
+            }
+            let Some(page) = self.pages.borrow().get(&sid).cloned() else { return };
+            set_holder(&page, &self.terminal(pane));
+            self.zoomed.set(Some(pane));
+        }
+        self.focus_pane(self.focused_pane.get());
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.zoomed.get().is_some()
+    }
+
+    /// Bring `pane_id` on screen: select its tab, unzoom, focus it.
+    pub fn reveal_pane(self: &Rc<Self>, pane_id: u32) {
+        let Some(sid) = self.pane_surface.borrow().get(&pane_id).copied() else { return };
+        if let Some(z) = self.zoomed.get().filter(|z| *z != pane_id) {
+            // Unzoom the tab the zoomed pane lives in, which may be another.
+            self.zoomed.set(None);
+            let zs = self.pane_surface.borrow().get(&z).copied();
+            if let Some(zs) = zs {
+                self.rebuild_tab(zs, true);
+            }
+        }
+        if let Some(page) = self.pages.borrow().get(&sid).cloned() {
+            self.tabs.set_selected_page(&page);
+        }
+        self.focus_pane(pane_id);
     }
 
     fn widget_for(self: &Rc<Self>, node: &Node) -> gtk::Widget {
@@ -257,6 +322,32 @@ impl WorkspaceView {
         focused.is_ancestor(&page.child()) || focused == page.child()
     }
 
+    /// A terminal moved into a new split tree takes the focus only once
+    /// that tree is mapped; until then GTK hands it to another widget (and
+    /// keys typed go nowhere). Check again for a moment until it holds.
+    fn refocus_when_mapped(self: &Rc<Self>, pane_id: u32) {
+        let w = Rc::downgrade(self);
+        let tries = Cell::new(0);
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            let Some(v) = w.upgrade() else { return glib::ControlFlow::Break };
+            let Some(t) = v.terminals.borrow().get(&pane_id).cloned() else {
+                return glib::ControlFlow::Break;
+            };
+            tries.set(tries.get() + 1);
+            if v.focused_pane.get() != pane_id || tries.get() > 20 {
+                return glib::ControlFlow::Break;
+            }
+            if t.is_mapped() && !t.has_focus() {
+                t.grab_focus();
+            }
+            // Keep checking a few rounds: a late allocation can move it again.
+            if t.is_mapped() && t.has_focus() && tries.get() >= 3 {
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     pub fn focus_pane(&self, pane_id: u32) {
         if let Some(t) = self.terminals.borrow().get(&pane_id) {
             t.grab_focus();
@@ -282,6 +373,17 @@ impl WorkspaceView {
             self.focus_pane(next);
         }
     }
+}
+
+/// Make `widget` the only thing in a tab.
+fn set_holder(page: &adw::TabPage, widget: &gtk::Widget) {
+    let holder: gtk::Box = page.child().downcast().expect("tab holder");
+    detach(widget);
+    while let Some(c) = holder.first_child() {
+        holder.remove(&c);
+    }
+    widget.set_vexpand(true);
+    holder.append(widget);
 }
 
 /// Take a widget out of whatever container holds it, so it can be put
