@@ -177,3 +177,18 @@ fn splits_tabs_and_closing() {
     c.close_workspace(ws).unwrap();
     assert!(!c.workspaces().unwrap().iter().any(|w| w.id == ws));
 }
+
+#[test]
+fn reads_and_changes_settings() {
+    let Some(d) = daemon("config") else { return };
+    let c = &d.client;
+    let before = c.config().unwrap();
+    assert!(before.font_size > 0, "{before:?}");
+    assert!(before.theme == "dark" || before.theme == "light", "{before:?}");
+    c.set_config("font_size", "17").unwrap();
+    c.set_config("theme", "light").unwrap();
+    let after = c.config().unwrap();
+    assert_eq!((after.font_size, after.theme.as_str()), (17, "light"));
+    // The daemon refuses what it cannot honour.
+    assert!(matches!(c.set_config("theme", "purple"), Err(Error::Daemon { .. })));
+}

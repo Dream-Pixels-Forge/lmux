@@ -13,7 +13,7 @@ pub struct Item {
     pub run: Rc<dyn Fn()>,
 }
 
-pub fn open(parent: &impl IsA<gtk::Widget>, items: Vec<Item>) {
+pub fn open(parent: &impl IsA<gtk::Widget>, items: Vec<Item>) -> adw::Dialog {
     let items = Rc::new(items);
     let entry =
         gtk::SearchEntry::builder().placeholder_text("Type a command or a workspace").build();
@@ -59,7 +59,8 @@ pub fn open(parent: &impl IsA<gtk::Widget>, items: Vec<Item>) {
                 let hint = gtk::Label::new(Some(&items[i].hint));
                 hint.add_css_class("dim-label");
                 row.append(&hint);
-                list.append(&row);
+                // Rows never take the keyboard: it stays in the search box.
+                list.append(&gtk::ListBoxRow::builder().child(&row).focusable(false).build());
             }
             if let Some(first) = list.row_at_index(0) {
                 list.select_row(Some(&first));
@@ -108,6 +109,9 @@ pub fn open(parent: &impl IsA<gtk::Widget>, items: Vec<Item>) {
         });
         entry.add_controller(keys);
     }
+    // Not grab_focus(): the dialog picks its focus once mapped, and would
+    // pick the first row (so Enter ran it, whatever was typed).
+    dialog.set_focus(Some(&entry));
     dialog.present(Some(parent));
-    entry.grab_focus();
+    dialog
 }

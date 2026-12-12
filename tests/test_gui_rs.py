@@ -12,12 +12,17 @@ with xdotool, and every result checked in the daemon's own state:
   * Ctrl+Shift+X closes the focused pane;
   * Ctrl+Shift+U goes to the agent waiting on the user, in another workspace;
   * Ctrl+Shift+Z zooms the focused pane (its terminal gets the whole tab);
-  * Ctrl+K opens the palette: "split below" + Enter splits.
+  * Ctrl+K opens the palette: "split below" + Enter splits;
+  * the font set in the daemon's config is the terminals' font, and the
+    settings dialog (Ctrl+,) saves a change through config.set;
+  * a task's card shows its +/- line counts, and Ctrl+Shift+G shows its diff
+    (checked by colour: the dialog draws added lines green).
 
 Skipped when lmux-gtk, build/lmux, Xvfb or xdotool is missing.
 
     python3 tests/test_gui_rs.py [-v]
     LMUX_GTK=path/to/lmux-gtk python3 tests/test_gui_rs.py
+    LMUX_GUI_SHOTS=DIR python3 tests/test_gui_rs.py   # keep screenshots in DIR
 """
 
 import json
@@ -267,10 +272,101 @@ class TestRustGui(unittest.TestCase):
         subprocess.run(["xdotool", "type", "--delay", "20", "split below"], env=self.env,
                        check=True)
         time.sleep(0.3)
+        if os.environ.get("LMUX_GUI_SHOTS"):
+            img = self.shot()
+            img and img.save(os.path.join(os.environ["LMUX_GUI_SHOTS"], "palette.png"))
         self.keys("Return")
         self.wait(lambda: len(self.pane_ids()) == 2, "the palette's split")
         split = next(p for p in self._panes() if p["id"] == max(self.pane_ids()))
         self.assertEqual(split["split_dir"], "v")
+
+    def shot(self):
+        """The screen, as a PIL image (None without PIL or ImageMagick)."""
+        try:
+            from PIL import Image
+        except ImportError:
+            return None
+        path = self.tmp / "shot.png"
+        r = subprocess.run(["import", "-window", "root", str(path)], env=self.env,
+                           capture_output=True)
+        return Image.open(path).convert("RGB") if r.returncode == 0 else None
+
+    @staticmethod
+    def count_near(img, rgb, box, tol=40):
+        """Pixels in `box` within `tol` of colour `rgb`."""
+        data = img.crop(box).tobytes()
+        return sum(1 for i in range(0, len(data), 3)
+                   if all(abs(data[i + k] - rgb[k]) <= tol for k in range(3)))
+
+    def test_settings_font_and_theme(self):
+        # A big font, set before the GUI starts, is what its terminals use.
+        self.request("config.set", key="font_size", value="24")
+        self.request("config.set", key="theme", value="dark")
+        self.start_gui()
+        first = self.pane_ids()[0]
+        _, cols = self.size(first)
+        self.assertLess(cols, 90, "a 24pt font fits far fewer than ~120 columns")
+
+        # Ctrl+, opens the settings on the theme row: pick Light.
+        self.keys("ctrl+comma")
+        time.sleep(1.2)
+        self.keys("Return")
+        time.sleep(0.6)
+        self.keys("Down", "Return")
+        self.wait(lambda: self.request("config.get", key="theme").get("value") == "light",
+                  "the daemon to save the theme")
+        time.sleep(0.6)
+        img = self.shot()
+        if img is not None:
+            # The sidebar's header is light now.
+            r, g, b = img.getpixel((150, 120))
+            self.assertGreater(r + g + b, 600, (r, g, b))
+        self.keys("Escape")
+
+    def test_task_changes_on_card_and_in_diff_view(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        git = lambda *a: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a],
+                                        cwd=repo, check=True, capture_output=True)
+        git("init", "-q", "-b", "main")
+        (repo / "app.txt").write_text("one\ntwo\n")
+        git("add", "app.txt")
+        git("commit", "-q", "-m", "start")
+        git("switch", "-q", "-c", "feature")
+        (repo / "app.txt").write_text("one\n" + "".join(f"added line {i}\n" for i in range(30)))
+        (repo / "notes.txt").write_text("new file\n")
+        self.request("task.create", name="demo", repo=repo, root=repo, branch="feature",
+                     base="main", title="Demo task")
+        self.start_gui()
+        img = self.shot()
+        green = (46, 160, 67)  # diff.rs / sidebar.rs: added lines and counts
+        if img is not None:
+            self.assertGreater(self.count_near(img, green, (0, 50, 285, 400)), 5,
+                               "the task card shows its +N count")
+        # Go to the task (palette), then Ctrl+Shift+G.
+        self.keys("ctrl+k")
+        time.sleep(0.8)
+        subprocess.run(["xdotool", "type", "--delay", "20", "demo task"], env=self.env, check=True)
+        time.sleep(0.3)
+        self.keys("Return")
+        time.sleep(1.5)
+        before = self.shot()
+        self.keys("ctrl+shift+g")
+        time.sleep(2.0)
+        after = self.shot()
+        if os.environ.get("LMUX_GUI_SHOTS") and after is not None:
+            after.save(os.path.join(os.environ["LMUX_GUI_SHOTS"], "diff-view.png"))
+        if before is not None:
+            body = (300, 50, 1280, 820)
+            self.assertGreater(self.count_near(after, green, body),
+                               self.count_near(before, green, body) + 200,
+                               "the diff dialog shows added lines in green")
+        # Closing it gives the keyboard back to the task's terminal.
+        self.keys("Escape")
+        time.sleep(0.8)
+        task_pane = self.request("task.get", name="demo")["pane_id"]
+        self.type("echo BACK-IN-TASK")
+        self.assertTrue(self.screen_has(task_pane, "BACK-IN-TASK"), self.screen(task_pane))
 
 
 if __name__ == "__main__":

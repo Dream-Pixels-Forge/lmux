@@ -234,6 +234,16 @@ impl Client {
         id_of(&r, "surface.split")
     }
 
+    /// The daemon's settings (config.json), as `config.get` reports them.
+    pub fn config(&self) -> Result<Config> {
+        self.call("config.get", json!({}))
+    }
+
+    /// Change one setting; the daemon validates it and saves config.json.
+    pub fn set_config(&self, key: &str, value: &str) -> Result<()> {
+        self.request("config.set", args! {"key" => key, "value" => value}).map(|_| ())
+    }
+
     pub fn close_pane(&self, pane_id: u32) -> Result<()> {
         self.request("pane.close", args! {"id" => pane_id}).map(|_| ())
     }

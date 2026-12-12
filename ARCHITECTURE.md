@@ -253,8 +253,16 @@ are Python modules; only bundled ones load without approval.
   and tab as needed; the header counts them. Ctrl+Shift+Z zooms the
   focused pane. Ctrl+K or Ctrl+Shift+P opens the command palette
   (`palette.rs`): every action and "Go to" each workspace, ranked by
-  `fuzzy.rs` (prefix, word starts, runs of letters). `tests/test_gui_rs.py`
-  drives it under Xvfb.
+  `fuzzy.rs` (prefix, word starts, runs of letters). Ctrl+Shift+G shows
+  what the workspace changed (`diffview.rs`): a task against the merge
+  base of its base branch, working tree and untracked files included, as
+  `lmux task diff` does; any other workspace against HEAD in its cwd. Task
+  cards show the same +/- totals. Git runs in `diff.rs`, off the main
+  thread, through `flatpak-spawn --host` inside a Flatpak. Settings
+  (Ctrl+,, `settings.rs`) edit the daemon's config.json through
+  `config.set`, which validates and saves; the window applies font,
+  scrollback and theme once the daemon has accepted them.
+  `tests/test_gui_rs.py` drives it under Xvfb.
 
 Optional add-ons that are not part of the daemon live in `extensions/`
 (for example `extensions/feeds`, calendar and email feeds).

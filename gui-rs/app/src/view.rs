@@ -8,7 +8,7 @@
 
 use crate::layout::{self, Dir, Node};
 use adw::prelude::*;
-use lmux_client::{Client, Pane, Surface};
+use lmux_client::{Client, Config, Pane, Surface};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -33,10 +33,12 @@ pub struct WorkspaceView {
     last_panes: RefCell<Vec<Pane>>,
     /// The pane shown alone in its tab (Ctrl+Shift+Z), if any.
     zoomed: Cell<Option<u32>>,
+    /// The daemon's settings (font, scrollback), shared with the window.
+    settings: Rc<RefCell<Config>>,
 }
 
 impl WorkspaceView {
-    pub fn new(id: u32, client: Client) -> Rc<Self> {
+    pub fn new(id: u32, client: Client, settings: Rc<RefCell<Config>>) -> Rc<Self> {
         let tabs = adw::TabView::new();
         let bar = adw::TabBar::builder().view(&tabs).autohide(true).build();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -56,6 +58,7 @@ impl WorkspaceView {
             pane_surface: RefCell::new(HashMap::new()),
             last_panes: RefCell::new(Vec::new()),
             zoomed: Cell::new(None),
+            settings,
         });
         {
             let w = Rc::downgrade(&v);
@@ -291,7 +294,7 @@ impl WorkspaceView {
         let term = vte::Terminal::new();
         term.set_hexpand(true);
         term.set_vexpand(true);
-        term.set_scrollback_lines(10_000);
+        self.style(&term);
         match self.client.attach_pane(pane_id).map_err(|e| e.to_string()).and_then(|(_, fd)| {
             vte::Pty::foreign_sync(fd, None::<&gtk::gio::Cancellable>).map_err(|e| e.to_string())
         }) {
@@ -313,6 +316,20 @@ impl WorkspaceView {
         term.add_controller(focus);
         self.terminals.borrow_mut().insert(pane_id, term.clone());
         term.upcast()
+    }
+
+    fn style(&self, term: &vte::Terminal) {
+        let c = self.settings.borrow();
+        term.set_font(Some(&crate::settings::font(&c)));
+        let lines = if c.scrollback_lines > 0 { c.scrollback_lines } else { 10_000 };
+        term.set_scrollback_lines(i64::from(lines));
+    }
+
+    /// The settings changed: restyle every terminal.
+    pub fn restyle(&self) {
+        for t in self.terminals.borrow().values() {
+            self.style(t);
+        }
     }
 
     fn focus_in_current_tab(&self) -> bool {
