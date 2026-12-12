@@ -62,7 +62,9 @@ jobs:
             libadwaita-1-dev \
             libvte-2.91-gtk4-dev \
             xvfb \
-            xdotool
+            xdotool \
+            imagemagick \
+            python3-pil
 
       - name: Rust toolchain
         run: |

@@ -155,6 +155,21 @@ impl Event {
     }
 }
 
+/// The settings `config.get` returns (the GUI edits a few of them).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub font_family: String,
+    pub font_size: i32,
+    /// "dark" or "light".
+    pub theme: String,
+    pub scrollback_lines: i32,
+    pub show_sidebar: bool,
+    pub auto_save_session: bool,
+    pub auto_save_interval_sec: i32,
+    pub default_shell: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

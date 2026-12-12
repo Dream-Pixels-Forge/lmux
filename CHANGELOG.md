@@ -140,6 +140,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Ctrl+K (or Ctrl+Shift+P) opens a command palette with fuzzy ranking over
   every action and workspace. After a split made elsewhere, the focused
   terminal keeps the keyboard (the first keys typed used to be lost).
+- `lmux-gtk`: Ctrl+Shift+G shows what a task changed against its base
+  branch (uncommitted and untracked files included): changed files with
+  their line counts, and each file's diff in colour. Other workspaces show
+  their uncommitted changes. Task cards in the sidebar show +/- totals.
+- `lmux-gtk`: settings (Ctrl+, or the gear): theme, terminal font,
+  scrollback, session saving and the shell for new panes. They are the
+  daemon's config.json, changed through `config.set`; a value the daemon
+  refuses is reported and not applied. The font is applied at start.
+- `lmux-gtk` palette: the search box keeps the keyboard. Before, the
+  dialog could move focus to the first row, so Enter ran that row whatever
+  was typed. Closing any dialog gives the keyboard back to the terminal.
 - `lmux task status [NAME]`: branch, ahead/behind, changes, agent state,
   listening ports, and the branch's PR with its review and checks (via
   `gh`). `task list` shows ports, and `task list --pr` the PRs.

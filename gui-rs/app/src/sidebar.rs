@@ -1,10 +1,15 @@
 //! Sidebar rows: one card per workspace, with its agent marker, a task
 //! badge and branch when the workspace is a task, and the latest message.
 
-use crate::markers;
+use crate::{diff, markers};
 use lmux_client::{Task, Workspace};
 
-pub fn row(ws: &Workspace, task: Option<&Task>, home: &str) -> gtk::ListBoxRow {
+pub fn row(
+    ws: &Workspace,
+    task: Option<&Task>,
+    changes: Option<diff::Totals>,
+    home: &str,
+) -> gtk::ListBoxRow {
     use gtk::prelude::*;
     let m = markers::attention_marker(ws);
     let marker = gtk::Label::builder().label(m.glyph).valign(gtk::Align::Start).build();
@@ -30,6 +35,22 @@ pub fn row(ws: &Workspace, task: Option<&Task>, home: &str) -> gtk::ListBoxRow {
         badge.add_css_class("task-badge");
         badge.set_tooltip_text(Some(&format!("task {} in {}", t.name, t.root)));
         head.append(&badge);
+    }
+    if let Some(t) = changes.filter(|t| t.files > 0) {
+        let l = gtk::Label::builder()
+            .use_markup(true)
+            .label(format!(
+                "<span foreground='#2ea043'>+{}</span> <span foreground='#e5534b'>\u{2212}{}</span>",
+                t.added, t.removed
+            ))
+            .tooltip_text(format!(
+                "{} file{} changed (Ctrl+Shift+G)",
+                t.files,
+                if t.files == 1 { "" } else { "s" }
+            ))
+            .build();
+        l.add_css_class("caption");
+        head.append(&l);
     }
     text.append(&head);
     let sub = markers::subtitle(ws, home);

@@ -92,4 +92,17 @@ mod tests {
     fn exact_word_wins_over_longer_word() {
         assert!(score("api", "Go to api").unwrap() > score("api", "Go to rapid-tests").unwrap());
     }
+
+    #[test]
+    fn a_workspace_name_with_a_space_finds_it() {
+        let labels =
+            ["New workspace", "Next agent waiting on you", "Go to default", "Go to Demo task"];
+        let r = rank("demo task", &labels);
+        assert_eq!(
+            labels[r[0]],
+            "Go to Demo task",
+            "{:?}",
+            r.iter().map(|i| labels[*i]).collect::<Vec<_>>()
+        );
+    }
 }

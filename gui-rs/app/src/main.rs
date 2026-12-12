@@ -10,22 +10,28 @@
 //! beside, Ctrl+Shift+X close pane, Ctrl+Shift+arrows move focus,
 //! Ctrl+Shift+S sidebar, Ctrl+Shift+Q quit. New here: Ctrl+Shift+U jumps to
 //! the next agent waiting on you (longest waiting first), Ctrl+Shift+Z zooms
-//! the focused pane, Ctrl+K or Ctrl+Shift+P opens the command palette.
+//! the focused pane, Ctrl+K or Ctrl+Shift+P opens the command palette,
+//! Ctrl+Shift+G shows what the workspace's task changed, Ctrl+, settings.
 //!
 //! Usage: lmux-gtk [--socket PATH]
 
 mod attention;
+mod diff;
+mod diffview;
 mod fuzzy;
 mod layout;
 mod markers;
 mod palette;
+mod settings;
 mod sidebar;
 mod view;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use layout::Dir;
-use lmux_client::{AgentState, AgentStates, Client, EventFilter, Pane, Surface, Task, Workspace};
+use lmux_client::{
+    AgentState, AgentStates, Client, Config, EventFilter, Pane, Surface, Task, Workspace,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -49,13 +55,18 @@ const CSS: &str = "
 
 /// What the background threads tell the UI.
 enum Msg {
-    Workspaces(Result<(Vec<Workspace>, Vec<Task>), String>),
+    Workspaces(Result<Listing, String>),
     Layout(u32, Result<(Vec<Surface>, Vec<Pane>), String>),
     /// Something changed: the sidebar and the shown workspace need a look.
     Changed,
     /// Agent states, fetched for the attention key.
     Attention(Result<AgentStates, String>),
+    /// The daemon's settings, fetched at start.
+    Config(Config),
 }
+
+/// The sidebar's data: workspaces, tasks, and each task's changes (by root).
+type Listing = (Vec<Workspace>, Vec<Task>, HashMap<String, diff::Totals>);
 
 struct Ui {
     client: Client,
@@ -66,6 +77,10 @@ struct Ui {
     views: gtk::Stack,
     offline: adw::StatusPage,
     workspaces: RefCell<Vec<Workspace>>,
+    tasks: RefCell<Vec<Task>>,
+    config: Rc<RefCell<Config>>,
+    /// Ourselves, for callbacks that must not keep the window alive.
+    me: RefCell<std::rc::Weak<Ui>>,
     open: RefCell<HashMap<u32, Rc<WorkspaceView>>>,
     home: String,
     tx: async_channel::Sender<Msg>,
@@ -87,7 +102,16 @@ impl Ui {
         self.spawn(|c| {
             Msg::Workspaces(
                 c.workspaces()
-                    .map(|w| (w, c.tasks().unwrap_or_default()))
+                    .map(|w| {
+                        let tasks = c.tasks().unwrap_or_default();
+                        let changes = tasks
+                            .iter()
+                            .filter_map(|t| {
+                                diff::task_totals(&t.root, &t.base).map(|d| (t.root.clone(), d))
+                            })
+                            .collect();
+                        (w, tasks, changes)
+                    })
                     .map_err(|e| e.to_string()),
             )
         });
@@ -100,8 +124,8 @@ impl Ui {
         self.spawn(move |c| Msg::Layout(id, c.layout(id).map_err(|e| e.to_string())));
     }
 
-    fn show_workspaces(&self, result: Result<(Vec<Workspace>, Vec<Task>), String>) {
-        let (wss, tasks) = match result {
+    fn show_workspaces(&self, result: Result<Listing, String>) {
+        let (wss, tasks, changes) = match result {
             Ok(r) => r,
             Err(e) => {
                 self.offline.set_description(Some(&format!(
@@ -125,8 +149,10 @@ impl Ui {
         }
         for ws in &wss {
             let task = tasks.iter().find(|t| t.workspace_id == ws.id);
-            self.list.append(&sidebar::row(ws, task, &self.home));
+            let stats = task.and_then(|t| changes.get(&t.root).copied());
+            self.list.append(&sidebar::row(ws, task, stats, &self.home));
         }
+        *self.tasks.borrow_mut() = tasks;
         // Views of closed workspaces go.
         let gone: Vec<u32> = self
             .open
@@ -160,7 +186,7 @@ impl Ui {
         let Some(id) = self.selected_id() else { return };
         let existing = self.open.borrow().get(&id).cloned();
         let view = existing.unwrap_or_else(|| {
-            let v = WorkspaceView::new(id, self.client.clone());
+            let v = WorkspaceView::new(id, self.client.clone(), self.config.clone());
             self.views.add_named(&v.root, Some(&id.to_string()));
             self.open.borrow_mut().insert(id, v.clone());
             v
@@ -328,7 +354,56 @@ impl Ui {
                 }),
             });
         }
-        palette::open(&self.stack, items);
+        self.refocus_after(&palette::open(&self.stack, items));
+    }
+
+    /// Ctrl+Shift+G: the shown workspace's changes. A task is diffed
+    /// against its base branch; any other workspace, against HEAD in its cwd.
+    fn show_changes(&self) {
+        let Some(id) = self.selected_id() else { return };
+        let ws = self.workspaces.borrow().iter().find(|w| w.id == id).cloned();
+        let Some(ws) = ws else { return };
+        let task = self.tasks.borrow().iter().find(|t| t.workspace_id == id).cloned();
+        let (root, base) = match task {
+            Some(t) => (t.root, t.base),
+            None => (ws.cwd.clone(), String::new()),
+        };
+        if root.is_empty() {
+            return;
+        }
+        self.refocus_after(&diffview::open(&self.stack, &ws.title, root.into(), base));
+    }
+
+    fn open_settings(self: &Rc<Self>) {
+        let ui = Rc::downgrade(self);
+        let on_change: settings::OnChange = Rc::new(move |c: &Config| {
+            if let Some(ui) = ui.upgrade() {
+                ui.apply_config(c.clone());
+            }
+        });
+        let current = self.config.borrow().clone();
+        self.refocus_after(&settings::open(&self.stack, self.client.clone(), current, on_change));
+    }
+
+    /// When `dialog` closes, the keyboard goes back to the shown terminal
+    /// (GTK may otherwise leave it on a header button).
+    fn refocus_after(&self, dialog: &adw::Dialog) {
+        let ui = self.me.borrow().clone();
+        dialog.connect_closed(move |_| {
+            let Some(v) = ui.upgrade().and_then(|u| u.current_view()) else { return };
+            let p = v.focused_pane.get();
+            if p != 0 {
+                v.focus_pane(p);
+            }
+        });
+    }
+
+    fn apply_config(&self, c: Config) {
+        settings::apply_theme(&c);
+        *self.config.borrow_mut() = c;
+        for v in self.open.borrow().values() {
+            v.restyle();
+        }
     }
 
     fn new_workspace(&self) {
@@ -376,7 +451,7 @@ struct Action {
     accels: &'static [&'static str],
     key: &'static str,
     label: &'static str,
-    run: fn(&Ui),
+    run: fn(&Rc<Ui>),
 }
 
 const fn act(
@@ -384,7 +459,7 @@ const fn act(
     accels: &'static [&'static str],
     key: &'static str,
     label: &'static str,
-    run: fn(&Ui),
+    run: fn(&Rc<Ui>),
 ) -> Action {
     Action { name, accels, key, label, run }
 }
@@ -403,6 +478,8 @@ const ACTIONS: &[Action] = &[
         u.next_attention()
     }),
     act("palette", &["<Ctrl>k", "<Ctrl><Shift>p"], "Ctrl+K", "", |u| u.palette()),
+    act("show-changes", &["<Ctrl><Shift>g"], "Ctrl+Shift+G", "Show changes", |u| u.show_changes()),
+    act("settings", &["<Ctrl>comma"], "Ctrl+,", "Settings", |u| u.open_settings()),
     act("focus-up", &["<Ctrl><Shift>Up"], "Ctrl+Shift+Up", "Focus pane above", |u| {
         move_focus(u, Dir::Up)
     }),
@@ -459,6 +536,10 @@ fn build(app: &adw::Application, client: Client) {
     add.set_tooltip_text(Some("New workspace (Ctrl+Shift+N)"));
     add.set_action_name(Some("win.new-workspace"));
     sidebar_header.pack_start(&add);
+    let prefs = gtk::Button::from_icon_name("emblem-system-symbolic");
+    prefs.set_tooltip_text(Some("Settings (Ctrl+,)"));
+    prefs.set_action_name(Some("win.settings"));
+    sidebar_header.pack_end(&prefs);
     sidebar_view.add_top_bar(&sidebar_header);
     sidebar_view.set_content(Some(&gtk::ScrolledWindow::builder().child(&list).build()));
     let sidebar_page =
@@ -471,6 +552,7 @@ fn build(app: &adw::Application, client: Client) {
         ("view-dual-symbolic", "win.split-beside", "Split beside (Ctrl+Shift+D)"),
         ("view-paged-symbolic", "win.split-below", "Split below (Ctrl+Shift+E)"),
         ("tab-new-symbolic", "win.new-tab", "New tab (Ctrl+Shift+T)"),
+        ("document-edit-symbolic", "win.show-changes", "Changes (Ctrl+Shift+G)"),
     ] {
         let b = gtk::Button::from_icon_name(icon);
         b.set_action_name(Some(action));
@@ -520,12 +602,16 @@ fn build(app: &adw::Application, client: Client) {
         views,
         offline,
         workspaces: RefCell::new(Vec::new()),
+        tasks: RefCell::new(Vec::new()),
+        config: Rc::new(RefCell::new(Config::default())),
+        me: RefCell::new(std::rc::Weak::new()),
         open: RefCell::new(HashMap::new()),
         home: std::env::var("HOME").unwrap_or_default(),
         tx: tx.clone(),
         attention,
         pending_reveal: Cell::new(None),
     });
+    *ui.me.borrow_mut() = Rc::downgrade(&ui);
     add_actions(app, &window, &ui);
     {
         let ui = ui.clone();
@@ -543,6 +629,7 @@ fn build(app: &adw::Application, client: Client) {
                     Msg::Workspaces(r) => ui.show_workspaces(r),
                     Msg::Layout(id, r) => ui.apply_layout(id, r),
                     Msg::Attention(r) => ui.show_attention(r),
+                    Msg::Config(c) => ui.apply_config(c),
                     Msg::Changed => {
                         // Coalesce a burst of events into one refresh.
                         let mut other = Vec::new();
@@ -557,6 +644,7 @@ fn build(app: &adw::Application, client: Client) {
                                 Msg::Workspaces(r) => ui.show_workspaces(r),
                                 Msg::Layout(id, r) => ui.apply_layout(id, r),
                                 Msg::Attention(r) => ui.show_attention(r),
+                                Msg::Config(c) => ui.apply_config(c),
                                 Msg::Changed => {}
                             }
                         }
@@ -566,6 +654,8 @@ fn build(app: &adw::Application, client: Client) {
         });
     }
     watch_events(client, tx);
+    // Settings first, so the first terminals get the configured font.
+    ui.spawn(|c| Msg::Config(c.config().unwrap_or_default()));
     ui.refresh();
     window.present();
 }
