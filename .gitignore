@@ -11,6 +11,7 @@ dev-notes/
 
 # Build output
 build/
+gui-rs/target/
 dist/
 out/
 

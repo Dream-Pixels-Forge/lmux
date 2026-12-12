@@ -230,6 +230,19 @@ notification rings and settings. `daemon_client.py` is the socket client and
 starts the daemon when none answers. Sidebar extensions (`extensions.py`)
 are Python modules; only bundled ones load without approval.
 
+**The new GUI (Phase 4) is Rust** on gtk4-rs, libadwaita and vte4, in
+`gui-rs/`, and will replace the GTK3 one (kept behind a flag until it does):
+
+- `gui-rs/client` (`lmux-client`): the daemon protocol, no GTK. Typed
+  replies (`Workspace`, `Pane`, `Task`, `AgentStates`), the event stream,
+  and `pane.attach`, whose pty arrives as `SCM_RIGHTS`. It refuses a socket
+  that is not ours, like the CLI.
+- `gui-rs/app` (`lmux-gtk`): a libadwaita window whose sidebar lists
+  workspaces with their agent state (`markers.rs`, the same rules as
+  `gui/agent_markers.py`) and whose content attaches a VTE to the selected
+  workspace's focused pane. The event stream drives refreshes; when the
+  daemon is down it shows that and reconnects.
+
 Optional add-ons that are not part of the daemon live in `extensions/`
 (for example `extensions/feeds`, calendar and email feeds).
 
@@ -241,6 +254,7 @@ src/core/           daemon library (files listed in the diagram above)
 src/cli/main.c      CLI and `lmux daemon` entry point
 src/browser.c       daemon-side browser command stub (rendering is in the GUI)
 gui/                Python GTK3 GUI (gui/gtk4/: experimental GTK4 port)
+gui-rs/             the new GUI in Rust: client/ (daemon protocol), app/ (GTK4)
 extensions/         optional add-ons, not installed by default
 web/                standalone web dashboard (`lmux web`)
 tests/              C unit tests (test_*.c), Python integration suite
