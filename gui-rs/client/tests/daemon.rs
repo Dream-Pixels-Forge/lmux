@@ -153,3 +153,27 @@ fn attach_pane_hands_over_a_live_pty() {
     );
     assert!(matches!(c.attach_pane(999_999), Err(Error::Daemon { .. }) | Err(Error::Protocol(_))));
 }
+
+#[test]
+fn splits_tabs_and_closing() {
+    let Some(d) = daemon("layout") else { return };
+    let c = &d.client;
+    let ws = c.create_workspace("layout").unwrap();
+    let first = c.panes(ws).unwrap()[0].id;
+    let below = c.split_pane(ws, first, true).unwrap();
+    let beside = c.split_pane(ws, below, false).unwrap();
+    let (surfaces, panes) = c.layout(ws).unwrap();
+    assert_eq!(surfaces.len(), 1);
+    let p = |id| panes.iter().find(|p| p.id == id).unwrap().clone();
+    assert_eq!((p(below).split_from, p(below).split_dir.as_str()), (first, "v"));
+    assert_eq!((p(beside).split_from, p(beside).split_dir.as_str()), (below, "h"));
+    let tab = c.create_surface(ws, "second").unwrap();
+    assert_eq!(c.surfaces(ws).unwrap().len(), 2);
+    c.focus_surface(ws, tab).unwrap();
+    assert!(c.surfaces(ws).unwrap().iter().any(|s| s.id == tab && s.focused));
+    c.close_surface(ws, tab).unwrap();
+    c.close_pane(beside).unwrap();
+    assert_eq!(c.panes(ws).unwrap().len(), 2);
+    c.close_workspace(ws).unwrap();
+    assert!(!c.workspaces().unwrap().iter().any(|w| w.id == ws));
+}

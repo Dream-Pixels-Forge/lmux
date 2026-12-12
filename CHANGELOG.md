@@ -129,6 +129,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selected workspace's pane, attached to the daemon's terminal, updating
   from the event stream. `lmux-client` is the daemon protocol as a Rust
   library. CI builds, lints and tests it. The GTK3 GUI is unchanged.
+- `lmux-gtk` shows each workspace's tabs and splits, one terminal per
+  pane, and follows changes made elsewhere (CLI, agents). Ctrl+Shift+E/D
+  split, X closes a pane, T/W open and close tabs, N adds a workspace and
+  the arrows move focus, also while a terminal has the keyboard (the GTK3
+  GUI's palette key lost to VTE). Task workspaces get a badge.
 - `lmux task status [NAME]`: branch, ahead/behind, changes, agent state,
   listening ports, and the branch's PR with its review and checks (via
   `gh`). `task list` shows ports, and `task list --pr` the PRs.

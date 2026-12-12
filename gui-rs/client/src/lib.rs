@@ -184,6 +184,60 @@ impl Client {
         self.call("agent.states", json!({}))
     }
 
+    /// A workspace's tabs.
+    pub fn surfaces(&self, workspace_id: u32) -> Result<Vec<Surface>> {
+        #[derive(Deserialize)]
+        struct R {
+            surfaces: Vec<Surface>,
+        }
+        Ok(self.call::<R>("surface.list", args! {"workspace_id" => workspace_id})?.surfaces)
+    }
+
+    /// Everything the GUI draws for one workspace, in two requests.
+    pub fn layout(&self, workspace_id: u32) -> Result<(Vec<Surface>, Vec<Pane>)> {
+        Ok((self.surfaces(workspace_id)?, self.panes(workspace_id)?))
+    }
+
+    pub fn create_workspace(&self, title: &str) -> Result<u32> {
+        let r = self.request("workspace.create", args! {"title" => title})?;
+        id_of(&r, "workspace.create")
+    }
+
+    pub fn close_workspace(&self, id: u32) -> Result<()> {
+        self.request("workspace.close", args! {"id" => id}).map(|_| ())
+    }
+
+    pub fn create_surface(&self, workspace_id: u32, title: &str) -> Result<u32> {
+        let r = self
+            .request("surface.create", args! {"workspace_id" => workspace_id, "title" => title})?;
+        id_of(&r, "surface.create")
+    }
+
+    pub fn close_surface(&self, workspace_id: u32, surface_id: u32) -> Result<()> {
+        self.request("surface.close", args! {"workspace_id" => workspace_id, "id" => surface_id})
+            .map(|_| ())
+    }
+
+    pub fn focus_surface(&self, workspace_id: u32, surface_id: u32) -> Result<()> {
+        self.request("surface.focus", args! {"workspace_id" => workspace_id, "id" => surface_id})
+            .map(|_| ())
+    }
+
+    /// Split `pane_id`: `vertical` stacks the new pane below it, otherwise
+    /// it goes beside it. Returns the new pane's id.
+    pub fn split_pane(&self, workspace_id: u32, pane_id: u32, vertical: bool) -> Result<u32> {
+        let r = self.request(
+            "surface.split",
+            args! {"workspace_id" => workspace_id, "pane_id" => pane_id,
+            "direction" => if vertical { "v" } else { "h" }},
+        )?;
+        id_of(&r, "surface.split")
+    }
+
+    pub fn close_pane(&self, pane_id: u32) -> Result<()> {
+        self.request("pane.close", args! {"id" => pane_id}).map(|_| ())
+    }
+
     pub fn select_workspace(&self, id: u32) -> Result<()> {
         self.request("workspace.select", args! {"id" => id}).map(|_| ())
     }
@@ -246,6 +300,16 @@ macro_rules! args {
         $( m.insert(($k).to_string(), ::serde_json::Value::String(($v).to_string())); )*
         ::serde_json::Value::Object(m)
     }};
+}
+
+/// The `id` of a create/split reply (a number, or a numeric string).
+fn id_of(v: &Value, cmd: &str) -> Result<u32> {
+    match v.get("id") {
+        Some(Value::Number(n)) => n.as_u64().map(|n| n as u32),
+        Some(Value::String(s)) => s.parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| Error::Protocol(format!("{cmd}: no id in {v}")))
 }
 
 fn write_request(w: &mut impl Write, cmd: &str, args: Value) -> Result<()> {
