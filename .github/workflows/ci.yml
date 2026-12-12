@@ -60,7 +60,9 @@ jobs:
             pkg-config \
             libgtk-4-dev \
             libadwaita-1-dev \
-            libvte-2.91-gtk4-dev
+            libvte-2.91-gtk4-dev \
+            xvfb \
+            xdotool
 
       - name: Rust toolchain
         run: |
@@ -97,6 +99,9 @@ jobs:
       - name: Release build
         working-directory: gui-rs
         run: cargo build --locked --release
+
+      - name: GUI end-to-end (Xvfb)
+        run: python3 tests/test_gui_rs.py
 
   # The 313-test Python suite is the only full gate: --unit covers the C
   # units, but every daemon behavior (pty, snapshot, harness) is exercised

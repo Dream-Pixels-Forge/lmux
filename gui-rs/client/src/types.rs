@@ -82,6 +82,15 @@ pub struct Pane {
     pub command_running: bool,
 }
 
+/// One row of `surface.list`: a tab.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Surface {
+    pub id: u32,
+    pub title: String,
+    pub focused: bool,
+}
+
 /// One row of `task.list`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]

@@ -237,11 +237,18 @@ are Python modules; only bundled ones load without approval.
   replies (`Workspace`, `Pane`, `Task`, `AgentStates`), the event stream,
   and `pane.attach`, whose pty arrives as `SCM_RIGHTS`. It refuses a socket
   that is not ours, like the CLI.
-- `gui-rs/app` (`lmux-gtk`): a libadwaita window whose sidebar lists
+- `gui-rs/app` (`lmux-gtk`): a libadwaita window. The sidebar lists
   workspaces with their agent state (`markers.rs`, the same rules as
-  `gui/agent_markers.py`) and whose content attaches a VTE to the selected
-  workspace's focused pane. The event stream drives refreshes; when the
-  daemon is down it shows that and reconnects.
+  `gui/agent_markers.py`), tasks with a badge. The content shows the
+  selected workspace (`view.rs`): its tabs in an `adw::TabView`, each tab's
+  panes in `gtk::Paned`s rebuilt from the daemon's `split_from` /
+  `split_dir` (`layout.rs`), one VTE per pane attached with `pane.attach`.
+  Terminals are cached by pane id and moved, not re-attached; a tab is
+  rebuilt only when its split tree changes, and focus is put back after.
+  The event stream drives refreshes; when the daemon is down it shows that
+  and reconnects. Keys match the GTK3 GUI (Ctrl+Shift+E/D split, X close,
+  T/W tabs, N workspace, arrows move focus) and work while a terminal has
+  the keyboard. `tests/test_gui_rs.py` drives it under Xvfb.
 
 Optional add-ons that are not part of the daemon live in `extensions/`
 (for example `extensions/feeds`, calendar and email feeds).

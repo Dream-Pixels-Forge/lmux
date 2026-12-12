@@ -1,21 +1,31 @@
 //! lmux-gtk: the lmux GUI on GTK4, libadwaita and VTE (Phase 4).
 //!
 //! The daemon owns every terminal; this window renders them. The sidebar
-//! lists workspaces with their agent state, and the content area attaches a
-//! VTE to the selected workspace's focused pane (`pane.attach` passes its
-//! pty). The event stream keeps the sidebar current.
+//! lists workspaces (tasks get a badge) with their agent state. The content
+//! shows the selected workspace: its tabs, each tab's splits, and a VTE per
+//! pane attached to the daemon's pty. The event stream keeps both current.
+//!
+//! Keys (as in the GTK3 GUI): Ctrl+Shift+N new workspace, Ctrl+Shift+T new
+//! tab, Ctrl+Shift+W close tab, Ctrl+Shift+E split below, Ctrl+Shift+D split
+//! beside, Ctrl+Shift+X close pane, Ctrl+Shift+arrows move focus,
+//! Ctrl+Shift+S sidebar, Ctrl+Shift+Q quit.
 //!
 //! Usage: lmux-gtk [--socket PATH]
 
+mod layout;
 mod markers;
+mod sidebar;
+mod view;
 
 use adw::prelude::*;
-use gtk::{gdk, glib};
-use lmux_client::{Client, EventFilter, Workspace};
-use std::cell::{Cell, RefCell};
+use gtk::{gdk, gio, glib};
+use layout::Dir;
+use lmux_client::{Client, EventFilter, Pane, Surface, Task, Workspace};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
-use vte::prelude::*;
+use view::WorkspaceView;
 
 const APP_ID: &str = "io.github.lmux.LmuxGtk";
 
@@ -27,59 +37,95 @@ const CSS: &str = "
 .marker.agent-idle { color: alpha(currentColor, 0.55); }
 .marker.agent-done { color: #3fb950; }
 .preview { font-size: smaller; font-style: italic; color: #d98c2b; }
+.task-badge { font-size: smaller; padding: 0 6px; border-radius: 6px;
+              background: alpha(currentColor, 0.1); }
 ";
 
 /// What the background threads tell the UI.
 enum Msg {
-    Workspaces(Result<Vec<Workspace>, String>),
+    Workspaces(Result<(Vec<Workspace>, Vec<Task>), String>),
+    Layout(u32, Result<(Vec<Surface>, Vec<Pane>), String>),
+    /// Something changed: the sidebar and the shown workspace need a look.
     Changed,
 }
 
 struct Ui {
     client: Client,
     list: gtk::ListBox,
+    split: adw::NavigationSplitView,
     stack: gtk::Stack,
     content: adw::NavigationPage,
-    content_view: adw::ToolbarView,
+    views: gtk::Stack,
     offline: adw::StatusPage,
     workspaces: RefCell<Vec<Workspace>>,
-    shown_pane: Cell<u32>,
+    open: RefCell<HashMap<u32, Rc<WorkspaceView>>>,
     home: String,
     tx: async_channel::Sender<Msg>,
 }
 
 impl Ui {
-    /// Fetch the workspace list off the main thread.
-    fn refresh(&self) {
+    fn spawn(&self, f: impl FnOnce(&Client) -> Msg + Send + 'static) {
         let (c, tx) = (self.client.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let r = c.workspaces().map_err(|e| e.to_string());
-            let _ = tx.send_blocking(Msg::Workspaces(r));
+            let _ = tx.send_blocking(f(&c));
         });
     }
 
-    fn show_workspaces(&self, result: Result<Vec<Workspace>, String>) {
-        let wss = match result {
-            Ok(w) => w,
+    fn refresh(&self) {
+        self.spawn(|c| {
+            Msg::Workspaces(
+                c.workspaces()
+                    .map(|w| (w, c.tasks().unwrap_or_default()))
+                    .map_err(|e| e.to_string()),
+            )
+        });
+        if let Some(id) = self.selected_id() {
+            self.refresh_layout(id);
+        }
+    }
+
+    fn refresh_layout(&self, id: u32) {
+        self.spawn(move |c| Msg::Layout(id, c.layout(id).map_err(|e| e.to_string())));
+    }
+
+    fn show_workspaces(&self, result: Result<(Vec<Workspace>, Vec<Task>), String>) {
+        let (wss, tasks) = match result {
+            Ok(r) => r,
             Err(e) => {
                 self.offline.set_description(Some(&format!(
                     "{}\n\nStart it with <tt>lmux daemon</tt>; this window reconnects by itself.",
                     glib::markup_escape_text(&e)
                 )));
                 self.stack.set_visible_child_name("offline");
-                self.shown_pane.set(0);
+                // Terminals of a daemon that went away are dead: start over.
+                for (_, v) in self.open.borrow_mut().drain() {
+                    self.views.remove(&v.root);
+                }
                 return;
             }
         };
         self.stack.set_visible_child_name("main");
         let selected = self.selected_id();
-        // Rebuilding the rows fires row-selected; keep the terminal as is.
         *self.workspaces.borrow_mut() = wss.clone();
         while let Some(row) = self.list.row_at_index(0) {
             self.list.remove(&row);
         }
         for ws in &wss {
-            self.list.append(&workspace_row(ws, &self.home));
+            let task = tasks.iter().find(|t| t.workspace_id == ws.id);
+            self.list.append(&sidebar::row(ws, task, &self.home));
+        }
+        // Views of closed workspaces go.
+        let gone: Vec<u32> = self
+            .open
+            .borrow()
+            .keys()
+            .filter(|id| !wss.iter().any(|w| w.id == **id))
+            .copied()
+            .collect();
+        for id in gone {
+            if let Some(v) = self.open.borrow_mut().remove(&id) {
+                self.views.remove(&v.root);
+            }
         }
         let index = selected.and_then(|id| wss.iter().position(|w| w.id == id)).unwrap_or(0);
         if let Some(row) = self.list.row_at_index(index as i32) {
@@ -92,107 +138,102 @@ impl Ui {
         self.workspaces.borrow().get(row.index() as usize).map(|w| w.id)
     }
 
-    /// Show the selected workspace's focused pane (attach once per pane).
+    fn current_view(&self) -> Option<Rc<WorkspaceView>> {
+        self.selected_id().and_then(|id| self.open.borrow().get(&id).cloned())
+    }
+
+    /// Show the selected workspace (creating its view the first time).
     fn open_selected(&self) {
         let Some(id) = self.selected_id() else { return };
-        let title = self
-            .workspaces
-            .borrow()
-            .iter()
-            .find(|w| w.id == id)
-            .map(|w| w.title.clone())
-            .unwrap_or_default();
-        self.content.set_title(&title);
-        let panes = match self.client.panes(id) {
-            Ok(p) => p,
-            Err(e) => return self.show_message(&format!("cannot list panes: {e}")),
+        let title = self.workspaces.borrow().iter().find(|w| w.id == id).map(|w| w.title.clone());
+        self.content.set_title(&title.unwrap_or_default());
+        let existing = self.open.borrow().get(&id).cloned();
+        let view = existing.unwrap_or_else(|| {
+            let v = WorkspaceView::new(id, self.client.clone());
+            self.views.add_named(&v.root, Some(&id.to_string()));
+            self.open.borrow_mut().insert(id, v.clone());
+            v
+        });
+        self.views.set_visible_child(&view.root);
+        self.split.set_show_content(true);
+        self.refresh_layout(id);
+        let c = self.client.clone();
+        std::thread::spawn(move || {
+            let _ = c.select_workspace(id);
+        });
+    }
+
+    fn apply_layout(&self, id: u32, r: Result<(Vec<Surface>, Vec<Pane>), String>) {
+        let Some(view) = self.open.borrow().get(&id).cloned() else { return };
+        match r {
+            Ok((surfaces, panes)) => {
+                let first = view.focused_pane.get() == 0;
+                view.sync(&surfaces, &panes, first);
+            }
+            Err(e) => eprintln!("lmux-gtk: workspace {id}: {e}"),
+        }
+    }
+
+    // ── actions ───────────────────────────────────────────────────
+
+    fn split(&self, vertical: bool) {
+        let Some(v) = self.current_view() else {
+            eprintln!("lmux-gtk: split: no workspace shown");
+            return;
         };
-        let Some(pane) = panes.iter().find(|p| p.focused).or(panes.first()) else {
-            return self.show_message("this workspace has no panes");
-        };
-        if self.shown_pane.get() == pane.id {
+        let (ws, pane) = (v.id, v.focused_pane.get());
+        if pane == 0 {
+            eprintln!("lmux-gtk: split: no focused pane in workspace {ws}");
             return;
         }
-        let attached =
-            self.client.attach_pane(pane.id).map_err(|e| e.to_string()).and_then(|(_res, fd)| {
-                vte::Pty::foreign_sync(fd, None::<&gtk::gio::Cancellable>)
-                    .map_err(|e| e.to_string())
-            });
-        match attached {
-            Ok(pty) => {
-                let term = vte::Terminal::new();
-                term.set_hexpand(true);
-                term.set_vexpand(true);
-                term.set_pty(Some(&pty));
-                self.content_view.set_content(Some(&term));
-                term.grab_focus();
-                self.shown_pane.set(pane.id);
-                let _ = self.client.select_workspace(id);
-            }
-            Err(e) => self.show_message(&format!("cannot attach to pane {}: {e}", pane.id)),
+        self.spawn(move |c| match c.split_pane(ws, pane, vertical) {
+            Ok(_) => Msg::Changed,
+            Err(e) => Msg::Layout(ws, Err(e.to_string())),
+        });
+    }
+
+    fn close_pane(&self) {
+        let Some(v) = self.current_view() else { return };
+        let pane = v.focused_pane.get();
+        if pane == 0 {
+            return;
         }
+        v.focused_pane.set(0);
+        self.spawn(move |c| {
+            let _ = c.close_pane(pane);
+            Msg::Changed
+        });
     }
 
-    fn show_message(&self, text: &str) {
-        self.shown_pane.set(0);
-        let page = adw::StatusPage::builder().title("Nothing to show").description(text).build();
-        self.content_view.set_content(Some(&page));
+    fn new_tab(&self) {
+        let Some(v) = self.current_view() else { return };
+        let ws = v.id;
+        self.spawn(move |c| {
+            let _ = c.create_surface(ws, "Shell");
+            Msg::Changed
+        });
+    }
+
+    fn close_tab(&self) {
+        let Some(v) = self.current_view() else { return };
+        let (ws, Some(sid)) = (v.id, v.current_surface()) else { return };
+        self.spawn(move |c| {
+            let _ = c.close_surface(ws, sid);
+            Msg::Changed
+        });
+    }
+
+    fn new_workspace(&self) {
+        let n = self.workspaces.borrow().len() + 1;
+        self.spawn(move |c| {
+            let _ = c.create_workspace(&format!("Workspace {n}"));
+            Msg::Changed
+        });
     }
 }
 
-fn workspace_row(ws: &Workspace, home: &str) -> gtk::ListBoxRow {
-    let m = markers::attention_marker(ws);
-    let marker = gtk::Label::builder().label(m.glyph).valign(gtk::Align::Start).build();
-    marker.add_css_class("marker");
-    if let Some(css) = m.css {
-        marker.add_css_class(css);
-    }
-    if !m.tooltip.is_empty() {
-        marker.set_tooltip_text(Some(&m.tooltip));
-    }
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    text.append(
-        &gtk::Label::builder()
-            .label(&ws.title)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .build(),
-    );
-    let sub = markers::subtitle(ws, home);
-    if !sub.is_empty() {
-        let l = gtk::Label::builder()
-            .label(&sub)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .build();
-        l.add_css_class("dim-label");
-        l.add_css_class("caption");
-        text.append(&l);
-    }
-    if !m.preview.is_empty() {
-        let l = gtk::Label::builder()
-            .label(&m.preview)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .build();
-        l.add_css_class("preview");
-        text.append(&l);
-    }
-    let hbox = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(8)
-        .margin_end(8)
-        .build();
-    hbox.append(&marker);
-    hbox.append(&text);
-    gtk::ListBoxRow::builder().child(&hbox).build()
-}
-
-/// Follow the daemon's events; on any change that affects the sidebar, ask
-/// for a refresh. Reconnects with backoff when the daemon goes away.
+/// Follow the daemon's events; on any change the GUI draws, ask for a
+/// refresh. Reconnects with backoff when the daemon goes away.
 fn watch_events(client: Client, tx: async_channel::Sender<Msg>) {
     const PREFIXES: [&str; 6] =
         ["workspace.", "pane.", "surface.", "agent.", "task.", "notification."];
@@ -220,6 +261,44 @@ fn watch_events(client: Client, tx: async_channel::Sender<Msg>) {
     });
 }
 
+fn add_actions(app: &adw::Application, window: &adw::ApplicationWindow, ui: &Rc<Ui>) {
+    type Act = fn(&Ui);
+    let table: [(&str, &str, Act); 11] = [
+        ("new-workspace", "<Ctrl><Shift>n", |u| u.new_workspace()),
+        ("new-tab", "<Ctrl><Shift>t", |u| u.new_tab()),
+        ("close-tab", "<Ctrl><Shift>w", |u| u.close_tab()),
+        ("split-below", "<Ctrl><Shift>e", |u| u.split(true)),
+        ("split-beside", "<Ctrl><Shift>d", |u| u.split(false)),
+        ("close-pane", "<Ctrl><Shift>x", |u| u.close_pane()),
+        ("focus-up", "<Ctrl><Shift>Up", |u| move_focus(u, Dir::Up)),
+        ("focus-down", "<Ctrl><Shift>Down", |u| move_focus(u, Dir::Down)),
+        ("focus-left", "<Ctrl><Shift>Left", |u| move_focus(u, Dir::Left)),
+        ("focus-right", "<Ctrl><Shift>Right", |u| move_focus(u, Dir::Right)),
+        ("toggle-sidebar", "<Ctrl><Shift>s", |u| {
+            u.split.set_collapsed(!u.split.is_collapsed());
+            u.split.set_show_content(true);
+        }),
+    ];
+    for (name, accel, f) in table {
+        let action = gio::SimpleAction::new(name, None);
+        let ui = ui.clone();
+        action.connect_activate(move |_, _| f(&ui));
+        window.add_action(&action);
+        app.set_accels_for_action(&format!("win.{name}"), &[accel]);
+    }
+    let quit = gio::SimpleAction::new("quit", None);
+    let a = app.clone();
+    quit.connect_activate(move |_, _| a.quit());
+    app.add_action(&quit);
+    app.set_accels_for_action("app.quit", &["<Ctrl><Shift>q"]);
+}
+
+fn move_focus(ui: &Ui, dir: Dir) {
+    if let Some(v) = ui.current_view() {
+        v.move_focus(dir);
+    }
+}
+
 fn build(app: &adw::Application, client: Client) {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
@@ -232,16 +311,35 @@ fn build(app: &adw::Application, client: Client) {
     let list = gtk::ListBox::new();
     list.add_css_class("navigation-sidebar");
     let sidebar_view = adw::ToolbarView::new();
-    sidebar_view.add_top_bar(&adw::HeaderBar::new());
+    let sidebar_header = adw::HeaderBar::new();
+    let add = gtk::Button::from_icon_name("list-add-symbolic");
+    add.set_tooltip_text(Some("New workspace (Ctrl+Shift+N)"));
+    add.set_action_name(Some("win.new-workspace"));
+    sidebar_header.pack_start(&add);
+    sidebar_view.add_top_bar(&sidebar_header);
     sidebar_view.set_content(Some(&gtk::ScrolledWindow::builder().child(&list).build()));
-    let sidebar = adw::NavigationPage::builder().title("Workspaces").child(&sidebar_view).build();
+    let sidebar_page =
+        adw::NavigationPage::builder().title("Workspaces").child(&sidebar_view).build();
 
+    let views = gtk::Stack::new();
     let content_view = adw::ToolbarView::new();
-    content_view.add_top_bar(&adw::HeaderBar::new());
+    let content_header = adw::HeaderBar::new();
+    for (icon, action, tip) in [
+        ("view-dual-symbolic", "win.split-beside", "Split beside (Ctrl+Shift+D)"),
+        ("view-paged-symbolic", "win.split-below", "Split below (Ctrl+Shift+E)"),
+        ("tab-new-symbolic", "win.new-tab", "New tab (Ctrl+Shift+T)"),
+    ] {
+        let b = gtk::Button::from_icon_name(icon);
+        b.set_action_name(Some(action));
+        b.set_tooltip_text(Some(tip));
+        content_header.pack_end(&b);
+    }
+    content_view.add_top_bar(&content_header);
+    content_view.set_content(Some(&views));
     let content = adw::NavigationPage::builder().title("lmux").child(&content_view).build();
 
     let split = adw::NavigationSplitView::builder()
-        .sidebar(&sidebar)
+        .sidebar(&sidebar_page)
         .content(&content)
         .min_sidebar_width(240.0)
         .build();
@@ -266,15 +364,17 @@ fn build(app: &adw::Application, client: Client) {
     let ui = Rc::new(Ui {
         client: client.clone(),
         list: list.clone(),
+        split,
         stack,
         content,
-        content_view,
+        views,
         offline,
         workspaces: RefCell::new(Vec::new()),
-        shown_pane: Cell::new(0),
+        open: RefCell::new(HashMap::new()),
         home: std::env::var("HOME").unwrap_or_default(),
         tx: tx.clone(),
     });
+    add_actions(app, &window, &ui);
     {
         let ui = ui.clone();
         list.connect_row_selected(move |_, row| {
@@ -289,10 +389,23 @@ fn build(app: &adw::Application, client: Client) {
             while let Ok(msg) = rx.recv().await {
                 match msg {
                     Msg::Workspaces(r) => ui.show_workspaces(r),
+                    Msg::Layout(id, r) => ui.apply_layout(id, r),
                     Msg::Changed => {
                         // Coalesce a burst of events into one refresh.
-                        while let Ok(Msg::Changed) = rx.try_recv() {}
+                        let mut other = Vec::new();
+                        while let Ok(m) = rx.try_recv() {
+                            if !matches!(m, Msg::Changed) {
+                                other.push(m);
+                            }
+                        }
                         ui.refresh();
+                        for m in other {
+                            match m {
+                                Msg::Workspaces(r) => ui.show_workspaces(r),
+                                Msg::Layout(id, r) => ui.apply_layout(id, r),
+                                Msg::Changed => {}
+                            }
+                        }
                     }
                 }
             }
@@ -325,7 +438,10 @@ fn main() -> glib::ExitCode {
             }
         }
     }
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
     app.connect_activate(move |app| build(app, client.clone()));
     app.run_with_args::<&str>(&[])
 }
