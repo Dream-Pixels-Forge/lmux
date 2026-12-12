@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- A workspace created with a directory could lose it to the daemon's own
+  directory, and every pane opened after that started there. The cwd
+  tracker read a new pane's directory between fork and exec, before the
+  child had moved to the workspace's directory. It now skips a process
+  that has not exec'd yet.
 - `workspace.refresh` set every listening port on the machine as the
   workspace's ports. Ports are now found per workspace.
 - Every workspace showed the same directory and branch (the GUI's or the

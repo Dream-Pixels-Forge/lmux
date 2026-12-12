@@ -43,6 +43,7 @@ const testPrograms = [
     { name: "test_remain_on_exit", sources: ["test_remain_on_exit.c"] },
     { name: "test_registry", sources: ["test_registry.c"] },
     { name: "test_session_groups", sources: ["test_session_groups.c"] },
+    { name: "test_cwd_track", sources: ["test_cwd_track.c"] },
 ];
 
 /* ── Compile and run each test ─────────────── */
