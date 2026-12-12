@@ -507,6 +507,7 @@ dependencies = [
  "async-channel",
  "gtk4",
  "libadwaita",
+ "libc",
  "lmux-client",
  "vte4",
 ]

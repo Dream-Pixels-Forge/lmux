@@ -218,6 +218,9 @@ jobs:
             exit 1
           fi
 
+      - name: Flatpak crate list matches gui-rs/Cargo.lock
+        run: python3 scripts/flatpak-cargo-sources.py --check
+
       - name: Check for common issues
         run: |
           # Check for TODO/FIXME/HACK/XXX markers. Match whole words only:
@@ -311,3 +314,7 @@ jobs:
           # least 2 periods" after a fully successful build.
           flatpak install --user "$PWD/build/flatpak/repo" io.github.lmux.lmux -y
           flatpak run io.github.lmux.lmux --version
+          # The GUI links against the runtime's GTK4, libadwaita and VTE:
+          # --help returns before opening a display.
+          flatpak run --command=lmux-gtk io.github.lmux.lmux --help
+          flatpak run --command=lmux-gui io.github.lmux.lmux --help
