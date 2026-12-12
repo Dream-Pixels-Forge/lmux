@@ -124,6 +124,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- The new GUI, in Rust (`gui-rs/`, gtk4-rs + libadwaita + vte4), first
+  slice: `lmux-gtk` lists workspaces with their agent state and renders the
+  selected workspace's pane, attached to the daemon's terminal, updating
+  from the event stream. `lmux-client` is the daemon protocol as a Rust
+  library. CI builds, lints and tests it. The GTK3 GUI is unchanged.
 - `lmux task status [NAME]`: branch, ahead/behind, changes, agent state,
   listening ports, and the branch's PR with its review and checks (via
   `gh`). `task list` shows ports, and `task list --pr` the PRs.

@@ -44,6 +44,60 @@ jobs:
       - name: Run unit tests
         run: node scripts/test.mjs --unit
 
+  # The Rust GUI (gui-rs/, Phase 4): formatting, lints, unit tests, the
+  # client's tests against a real daemon, and a release build.
+  gui-rs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libvte-2.91-gtk4-dev
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt
+          rustup default stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gui-rs/target
+          key: gui-rs-${{ runner.os }}-${{ hashFiles('gui-rs/Cargo.lock') }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Build the daemon (for the client's integration tests)
+        run: node scripts/build-core.mjs && node scripts/build-cli.mjs
+
+      - name: Format
+        working-directory: gui-rs
+        run: cargo fmt --all --check
+
+      - name: Lints
+        working-directory: gui-rs
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        working-directory: gui-rs
+        run: cargo test --locked
+
+      - name: Release build
+        working-directory: gui-rs
+        run: cargo build --locked --release
+
   # The 313-test Python suite is the only full gate: --unit covers the C
   # units, but every daemon behavior (pty, snapshot, harness) is exercised
   # solely through tests/test_integration.py, which nothing in CI ran.

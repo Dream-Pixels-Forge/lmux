@@ -4,7 +4,10 @@
 
 - **C17** compiler (GCC or Clang)
 - **Node.js** 18+ (build scripts)
-- **Python 3** with PyGObject + VTE (GUI)
+- **Python 3** with PyGObject + VTE (GTK3 GUI)
+- **Rust** (stable) with GTK 4.14+, libadwaita 1.5+ and VTE for GTK4 dev
+  packages (the new GUI in `gui-rs/`; on Debian/Ubuntu:
+  `libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev`)
 - **meson** / ninja (optional native build)
 - **fakeroot** + **dpkg-deb** (for Debian packaging)
 
@@ -29,6 +32,9 @@ node scripts/dev.mjs
 
 # Clean build artifacts
 node scripts/clean.mjs
+
+# The Rust GUI (gui-rs/): run it against a daemon
+cd gui-rs && cargo run -p lmux-gtk -- [--socket PATH]
 ```
 
 ## Test
@@ -52,6 +58,9 @@ python3 tests/benchmarks.py
 # Build with sanitizers (ASan/UBSan)
 node scripts/build-core.mjs --sanitize
 node scripts/test.mjs --sanitize --unit
+
+# The Rust GUI: format, lints, tests (the client's tests start build/lmux)
+cd gui-rs && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 ## Directory Structure
