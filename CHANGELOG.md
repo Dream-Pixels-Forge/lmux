@@ -134,6 +134,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   split, X closes a pane, T/W open and close tabs, N adds a workspace and
   the arrows move focus, also while a terminal has the keyboard (the GTK3
   GUI's palette key lost to VTE). Task workspaces get a badge.
+- `lmux-gtk`: Ctrl+Shift+U goes to the next agent waiting on you (blocked
+  or failed, longest waiting first), across workspaces and tabs; a header
+  button shows how many there are. Ctrl+Shift+Z zooms the focused pane.
+  Ctrl+K (or Ctrl+Shift+P) opens a command palette with fuzzy ranking over
+  every action and workspace. After a split made elsewhere, the focused
+  terminal keeps the keyboard (the first keys typed used to be lost).
 - `lmux task status [NAME]`: branch, ahead/behind, changes, agent state,
   listening ports, and the branch's PR with its review and checks (via
   `gh`). `task list` shows ports, and `task list --pr` the PRs.

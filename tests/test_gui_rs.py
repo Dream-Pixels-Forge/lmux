@@ -9,7 +9,10 @@ with xdotool, and every result checked in the daemon's own state:
     keyboard (the GTK3 GUI lost such keys to VTE);
   * Ctrl+Shift+T / W add and close a tab, and focus comes back to a pane;
   * Ctrl+Shift+arrows move focus to the pane on that side;
-  * Ctrl+Shift+X closes the focused pane.
+  * Ctrl+Shift+X closes the focused pane;
+  * Ctrl+Shift+U goes to the agent waiting on the user, in another workspace;
+  * Ctrl+Shift+Z zooms the focused pane (its terminal gets the whole tab);
+  * Ctrl+K opens the palette: "split below" + Enter splits.
 
 Skipped when lmux-gtk, build/lmux, Xvfb or xdotool is missing.
 
@@ -19,6 +22,7 @@ Skipped when lmux-gtk, build/lmux, Xvfb or xdotool is missing.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -213,6 +217,60 @@ class TestRustGui(unittest.TestCase):
         # it shows must be live: type into the GUI and see it in a pane.
         self.type("echo GUI-STILL-LIVE")
         self.assertTrue(any(self.screen_has(p, "GUI-STILL-LIVE", 3) for p in (first, new)))
+
+    def size(self, pane):
+        """The pane's terminal size as (rows, cols), asked of the shell."""
+        self.sizes = getattr(self, "sizes", 0) + 1
+        tag = f"SIZE{self.sizes}="  # each reading its own: the screen keeps old ones
+        self.type(f"stty size | sed 's/^/{tag}/'")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            m = re.search(tag + r"(\d+) (\d+)", self.screen(pane))
+            if m:
+                return int(m.group(1)), int(m.group(2))
+            time.sleep(0.2)
+        self.fail(f"no size from pane {pane}: {self.screen(pane)!r}")
+
+    def test_zoom_gives_the_pane_the_whole_tab(self):
+        self.start_gui()
+        first = self.pane_ids()[0]
+        self.request("surface.split", workspace_id=self.ws, pane_id=first, direction="h")
+        time.sleep(1.5)
+        self.keys("ctrl+shift+Left")  # back to the first pane
+        time.sleep(1.0)
+        _, half = self.size(first)
+        self.keys("ctrl+shift+z")
+        time.sleep(1.0)
+        _, whole = self.size(first)
+        self.assertGreater(whole, half * 1.6, (half, whole))
+        self.keys("ctrl+shift+z")
+        time.sleep(1.0)
+        _, back = self.size(first)
+        self.assertLess(abs(back - half), 3, (half, back))
+
+    def test_attention_key_goes_to_the_waiting_agent(self):
+        other = self.request("workspace.create", title="Agents")["id"]
+        target = next(p["id"] for p in self.request("pane.list", workspace_id=other)["panes"])
+        self.start_gui()
+        self.request("agent.report", state="blocked", pane_id=target, agent="claude",
+                     reason="permission")
+        time.sleep(1.0)
+        self.keys("ctrl+shift+u")
+        time.sleep(1.5)
+        self.type("echo ATTENDED")
+        self.assertTrue(self.screen_has(target, "ATTENDED"), self.screen(target))
+
+    def test_palette_runs_a_command(self):
+        self.start_gui()
+        self.keys("ctrl+k")
+        time.sleep(0.8)
+        subprocess.run(["xdotool", "type", "--delay", "20", "split below"], env=self.env,
+                       check=True)
+        time.sleep(0.3)
+        self.keys("Return")
+        self.wait(lambda: len(self.pane_ids()) == 2, "the palette's split")
+        split = next(p for p in self._panes() if p["id"] == max(self.pane_ids()))
+        self.assertEqual(split["split_dir"], "v")
 
 
 if __name__ == "__main__":

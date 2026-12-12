@@ -248,7 +248,13 @@ are Python modules; only bundled ones load without approval.
   The event stream drives refreshes; when the daemon is down it shows that
   and reconnects. Keys match the GTK3 GUI (Ctrl+Shift+E/D split, X close,
   T/W tabs, N workspace, arrows move focus) and work while a terminal has
-  the keyboard. `tests/test_gui_rs.py` drives it under Xvfb.
+  the keyboard. Ctrl+Shift+U walks the agents waiting on the user, longest
+  waiting first (`attention.rs`, from `agent.states`), switching workspace
+  and tab as needed; the header counts them. Ctrl+Shift+Z zooms the
+  focused pane. Ctrl+K or Ctrl+Shift+P opens the command palette
+  (`palette.rs`): every action and "Go to" each workspace, ranked by
+  `fuzzy.rs` (prefix, word starts, runs of letters). `tests/test_gui_rs.py`
+  drives it under Xvfb.
 
 Optional add-ons that are not part of the daemon live in `extensions/`
 (for example `extensions/feeds`, calendar and email feeds).

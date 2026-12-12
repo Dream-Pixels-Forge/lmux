@@ -8,20 +8,25 @@
 //! Keys (as in the GTK3 GUI): Ctrl+Shift+N new workspace, Ctrl+Shift+T new
 //! tab, Ctrl+Shift+W close tab, Ctrl+Shift+E split below, Ctrl+Shift+D split
 //! beside, Ctrl+Shift+X close pane, Ctrl+Shift+arrows move focus,
-//! Ctrl+Shift+S sidebar, Ctrl+Shift+Q quit.
+//! Ctrl+Shift+S sidebar, Ctrl+Shift+Q quit. New here: Ctrl+Shift+U jumps to
+//! the next agent waiting on you (longest waiting first), Ctrl+Shift+Z zooms
+//! the focused pane, Ctrl+K or Ctrl+Shift+P opens the command palette.
 //!
 //! Usage: lmux-gtk [--socket PATH]
 
+mod attention;
+mod fuzzy;
 mod layout;
 mod markers;
+mod palette;
 mod sidebar;
 mod view;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use layout::Dir;
-use lmux_client::{Client, EventFilter, Pane, Surface, Task, Workspace};
-use std::cell::RefCell;
+use lmux_client::{AgentState, AgentStates, Client, EventFilter, Pane, Surface, Task, Workspace};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -37,6 +42,7 @@ const CSS: &str = "
 .marker.agent-idle { color: alpha(currentColor, 0.55); }
 .marker.agent-done { color: #3fb950; }
 .preview { font-size: smaller; font-style: italic; color: #d98c2b; }
+.attention { color: #e5352a; font-weight: bold; }
 .task-badge { font-size: smaller; padding: 0 6px; border-radius: 6px;
               background: alpha(currentColor, 0.1); }
 ";
@@ -47,6 +53,8 @@ enum Msg {
     Layout(u32, Result<(Vec<Surface>, Vec<Pane>), String>),
     /// Something changed: the sidebar and the shown workspace need a look.
     Changed,
+    /// Agent states, fetched for the attention key.
+    Attention(Result<AgentStates, String>),
 }
 
 struct Ui {
@@ -61,6 +69,10 @@ struct Ui {
     open: RefCell<HashMap<u32, Rc<WorkspaceView>>>,
     home: String,
     tx: async_channel::Sender<Msg>,
+    /// "N need you" in the header; jumps like Ctrl+Shift+U.
+    attention: gtk::Button,
+    /// A pane to show once its workspace's layout has arrived.
+    pending_reveal: Cell<Option<(u32, u32)>>,
 }
 
 impl Ui {
@@ -105,6 +117,7 @@ impl Ui {
             }
         };
         self.stack.set_visible_child_name("main");
+        self.show_attention_count(&wss);
         let selected = self.selected_id();
         *self.workspaces.borrow_mut() = wss.clone();
         while let Some(row) = self.list.row_at_index(0) {
@@ -145,8 +158,6 @@ impl Ui {
     /// Show the selected workspace (creating its view the first time).
     fn open_selected(&self) {
         let Some(id) = self.selected_id() else { return };
-        let title = self.workspaces.borrow().iter().find(|w| w.id == id).map(|w| w.title.clone());
-        self.content.set_title(&title.unwrap_or_default());
         let existing = self.open.borrow().get(&id).cloned();
         let view = existing.unwrap_or_else(|| {
             let v = WorkspaceView::new(id, self.client.clone());
@@ -156,6 +167,7 @@ impl Ui {
         });
         self.views.set_visible_child(&view.root);
         self.split.set_show_content(true);
+        self.show_title();
         self.refresh_layout(id);
         let c = self.client.clone();
         std::thread::spawn(move || {
@@ -169,6 +181,13 @@ impl Ui {
             Ok((surfaces, panes)) => {
                 let first = view.focused_pane.get() == 0;
                 view.sync(&surfaces, &panes, first);
+                self.show_title(); // sync may have ended a zoom
+                if let Some((ws, pane)) = self.pending_reveal.get() {
+                    if ws == id {
+                        self.pending_reveal.set(None);
+                        view.reveal_pane(pane);
+                    }
+                }
             }
             Err(e) => eprintln!("lmux-gtk: workspace {id}: {e}"),
         }
@@ -223,6 +242,95 @@ impl Ui {
         });
     }
 
+    /// The header button: how many agents wait on the user, everywhere.
+    fn show_attention_count(&self, wss: &[Workspace]) {
+        let n: u32 = wss
+            .iter()
+            .filter_map(|w| w.agent.as_ref())
+            .map(|h| {
+                [AgentState::Blocked, AgentState::Failed]
+                    .iter()
+                    .map(|s| h.counts.get(s.as_str()).copied().unwrap_or(0))
+                    .sum::<u32>()
+            })
+            .sum();
+        self.attention.set_visible(n > 0);
+        self.attention.set_label(&format!("{n} need{} you", if n == 1 { "s" } else { "" }));
+    }
+
+    fn next_attention(&self) {
+        self.spawn(|c| Msg::Attention(c.agent_states().map_err(|e| e.to_string())));
+    }
+
+    /// Go to the next agent waiting on the user after the one on screen.
+    fn show_attention(&self, r: Result<AgentStates, String>) {
+        let states = match r {
+            Ok(s) => s,
+            Err(e) => return eprintln!("lmux-gtk: agent states: {e}"),
+        };
+        let current = self.current_view().map(|v| v.focused_pane.get()).filter(|p| *p != 0);
+        let Some(a) = attention::next(&states.agents, current) else { return };
+        let (ws, pane) = (a.workspace_id, a.pane_id);
+        if self.selected_id() == Some(ws) {
+            if let Some(v) = self.current_view() {
+                v.reveal_pane(pane);
+            }
+            return;
+        }
+        // Another workspace: select it; its layout arrives, then the pane shows.
+        self.pending_reveal.set(Some((ws, pane)));
+        let index = self.workspaces.borrow().iter().position(|w| w.id == ws);
+        if let Some(row) = index.and_then(|i| self.list.row_at_index(i as i32)) {
+            self.list.select_row(Some(&row));
+        }
+    }
+
+    fn zoom(&self) {
+        if let Some(v) = self.current_view() {
+            v.toggle_zoom();
+        }
+        self.show_title();
+    }
+
+    /// The content header: the workspace's title, marked while zoomed.
+    fn show_title(&self) {
+        let Some(id) = self.selected_id() else { return };
+        let title = self.workspaces.borrow().iter().find(|w| w.id == id).map(|w| w.title.clone());
+        let zoomed = self.current_view().is_some_and(|v| v.is_zoomed());
+        let title = title.unwrap_or_default();
+        self.content.set_title(&if zoomed { format!("{title} (zoomed)") } else { title });
+    }
+
+    fn palette(&self) {
+        let mut items: Vec<palette::Item> = ACTIONS
+            .iter()
+            .filter(|a| !a.label.is_empty())
+            .map(|a| {
+                let (list, name) = (self.list.clone(), a.name);
+                palette::Item {
+                    label: a.label.to_string(),
+                    hint: a.key.to_string(),
+                    run: Rc::new(move || {
+                        let _ = list.activate_action(&format!("win.{name}"), None);
+                    }),
+                }
+            })
+            .collect();
+        for (i, ws) in self.workspaces.borrow().iter().enumerate() {
+            let list = self.list.clone();
+            items.push(palette::Item {
+                label: format!("Go to {}", ws.title),
+                hint: "workspace".into(),
+                run: Rc::new(move || {
+                    if let Some(row) = list.row_at_index(i as i32) {
+                        list.select_row(Some(&row));
+                    }
+                }),
+            });
+        }
+        palette::open(&self.stack, items);
+    }
+
     fn new_workspace(&self) {
         let n = self.workspaces.borrow().len() + 1;
         self.spawn(move |c| {
@@ -261,30 +369,65 @@ fn watch_events(client: Client, tx: async_channel::Sender<Msg>) {
     });
 }
 
+/// A window action: its name, key, what it does, and its palette label
+/// (empty: not in the palette).
+struct Action {
+    name: &'static str,
+    accels: &'static [&'static str],
+    key: &'static str,
+    label: &'static str,
+    run: fn(&Ui),
+}
+
+const fn act(
+    name: &'static str,
+    accels: &'static [&'static str],
+    key: &'static str,
+    label: &'static str,
+    run: fn(&Ui),
+) -> Action {
+    Action { name, accels, key, label, run }
+}
+
+const ACTIONS: &[Action] = &[
+    act("new-workspace", &["<Ctrl><Shift>n"], "Ctrl+Shift+N", "New workspace", |u| {
+        u.new_workspace()
+    }),
+    act("new-tab", &["<Ctrl><Shift>t"], "Ctrl+Shift+T", "New tab", |u| u.new_tab()),
+    act("close-tab", &["<Ctrl><Shift>w"], "Ctrl+Shift+W", "Close tab", |u| u.close_tab()),
+    act("split-below", &["<Ctrl><Shift>e"], "Ctrl+Shift+E", "Split below", |u| u.split(true)),
+    act("split-beside", &["<Ctrl><Shift>d"], "Ctrl+Shift+D", "Split beside", |u| u.split(false)),
+    act("close-pane", &["<Ctrl><Shift>x"], "Ctrl+Shift+X", "Close pane", |u| u.close_pane()),
+    act("zoom", &["<Ctrl><Shift>z"], "Ctrl+Shift+Z", "Zoom pane", |u| u.zoom()),
+    act("next-attention", &["<Ctrl><Shift>u"], "Ctrl+Shift+U", "Next agent waiting on you", |u| {
+        u.next_attention()
+    }),
+    act("palette", &["<Ctrl>k", "<Ctrl><Shift>p"], "Ctrl+K", "", |u| u.palette()),
+    act("focus-up", &["<Ctrl><Shift>Up"], "Ctrl+Shift+Up", "Focus pane above", |u| {
+        move_focus(u, Dir::Up)
+    }),
+    act("focus-down", &["<Ctrl><Shift>Down"], "Ctrl+Shift+Down", "Focus pane below", |u| {
+        move_focus(u, Dir::Down)
+    }),
+    act("focus-left", &["<Ctrl><Shift>Left"], "Ctrl+Shift+Left", "Focus pane left", |u| {
+        move_focus(u, Dir::Left)
+    }),
+    act("focus-right", &["<Ctrl><Shift>Right"], "Ctrl+Shift+Right", "Focus pane right", |u| {
+        move_focus(u, Dir::Right)
+    }),
+    act("toggle-sidebar", &["<Ctrl><Shift>s"], "Ctrl+Shift+S", "Toggle sidebar", |u| {
+        u.split.set_collapsed(!u.split.is_collapsed());
+        u.split.set_show_content(true);
+    }),
+];
+
 fn add_actions(app: &adw::Application, window: &adw::ApplicationWindow, ui: &Rc<Ui>) {
-    type Act = fn(&Ui);
-    let table: [(&str, &str, Act); 11] = [
-        ("new-workspace", "<Ctrl><Shift>n", |u| u.new_workspace()),
-        ("new-tab", "<Ctrl><Shift>t", |u| u.new_tab()),
-        ("close-tab", "<Ctrl><Shift>w", |u| u.close_tab()),
-        ("split-below", "<Ctrl><Shift>e", |u| u.split(true)),
-        ("split-beside", "<Ctrl><Shift>d", |u| u.split(false)),
-        ("close-pane", "<Ctrl><Shift>x", |u| u.close_pane()),
-        ("focus-up", "<Ctrl><Shift>Up", |u| move_focus(u, Dir::Up)),
-        ("focus-down", "<Ctrl><Shift>Down", |u| move_focus(u, Dir::Down)),
-        ("focus-left", "<Ctrl><Shift>Left", |u| move_focus(u, Dir::Left)),
-        ("focus-right", "<Ctrl><Shift>Right", |u| move_focus(u, Dir::Right)),
-        ("toggle-sidebar", "<Ctrl><Shift>s", |u| {
-            u.split.set_collapsed(!u.split.is_collapsed());
-            u.split.set_show_content(true);
-        }),
-    ];
-    for (name, accel, f) in table {
-        let action = gio::SimpleAction::new(name, None);
-        let ui = ui.clone();
-        action.connect_activate(move |_, _| f(&ui));
+    for a in ACTIONS {
+        let action = gio::SimpleAction::new(a.name, None);
+        let (ui, run) = (ui.clone(), a.run);
+        action.connect_activate(move |_, _| run(&ui));
         window.add_action(&action);
-        app.set_accels_for_action(&format!("win.{name}"), &[accel]);
+        app.set_accels_for_action(&format!("win.{}", a.name), a.accels);
     }
     let quit = gio::SimpleAction::new("quit", None);
     let a = app.clone();
@@ -334,6 +477,13 @@ fn build(app: &adw::Application, client: Client) {
         b.set_tooltip_text(Some(tip));
         content_header.pack_end(&b);
     }
+    let attention = gtk::Button::builder()
+        .action_name("win.next-attention")
+        .tooltip_text("Go to the next agent waiting on you (Ctrl+Shift+U)")
+        .visible(false)
+        .build();
+    attention.add_css_class("attention");
+    content_header.pack_start(&attention);
     content_view.add_top_bar(&content_header);
     content_view.set_content(Some(&views));
     let content = adw::NavigationPage::builder().title("lmux").child(&content_view).build();
@@ -373,6 +523,8 @@ fn build(app: &adw::Application, client: Client) {
         open: RefCell::new(HashMap::new()),
         home: std::env::var("HOME").unwrap_or_default(),
         tx: tx.clone(),
+        attention,
+        pending_reveal: Cell::new(None),
     });
     add_actions(app, &window, &ui);
     {
@@ -390,6 +542,7 @@ fn build(app: &adw::Application, client: Client) {
                 match msg {
                     Msg::Workspaces(r) => ui.show_workspaces(r),
                     Msg::Layout(id, r) => ui.apply_layout(id, r),
+                    Msg::Attention(r) => ui.show_attention(r),
                     Msg::Changed => {
                         // Coalesce a burst of events into one refresh.
                         let mut other = Vec::new();
@@ -403,6 +556,7 @@ fn build(app: &adw::Application, client: Client) {
                             match m {
                                 Msg::Workspaces(r) => ui.show_workspaces(r),
                                 Msg::Layout(id, r) => ui.apply_layout(id, r),
+                                Msg::Attention(r) => ui.show_attention(r),
                                 Msg::Changed => {}
                             }
                         }
