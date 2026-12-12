@@ -16,6 +16,7 @@
 //! Usage: lmux-gtk [--socket PATH]
 
 mod attention;
+mod autostart;
 mod diff;
 mod diffview;
 mod fuzzy;
@@ -79,6 +80,9 @@ struct Ui {
     workspaces: RefCell<Vec<Workspace>>,
     tasks: RefCell<Vec<Task>>,
     config: Rc<RefCell<Config>>,
+    /// When the process started, for LMUX_GTK_TIMING=1 (startup time).
+    started: std::time::Instant,
+    timed: Cell<bool>,
     /// Ourselves, for callbacks that must not keep the window alive.
     me: RefCell<std::rc::Weak<Ui>>,
     open: RefCell<HashMap<u32, Rc<WorkspaceView>>>,
@@ -207,6 +211,7 @@ impl Ui {
             Ok((surfaces, panes)) => {
                 let first = view.focused_pane.get() == 0;
                 view.sync(&surfaces, &panes, first);
+                self.report_startup(&view, panes.len());
                 self.show_title(); // sync may have ended a zoom
                 if let Some((ws, pane)) = self.pending_reveal.get() {
                     if ws == id {
@@ -385,6 +390,19 @@ impl Ui {
         self.refocus_after(&settings::open(&self.stack, self.client.clone(), current, on_change));
     }
 
+    /// LMUX_GTK_TIMING=1: print the time from start to the first frame
+    /// that shows the first workspace's terminals, all attached.
+    fn report_startup(&self, view: &WorkspaceView, panes: usize) {
+        if self.timed.replace(true) {
+            return;
+        }
+        let started = self.started;
+        view.root.add_tick_callback(move |_, _| {
+            eprintln!("lmux-gtk: ready in {} ms ({panes} panes)", started.elapsed().as_millis());
+            glib::ControlFlow::Break
+        });
+    }
+
     /// When `dialog` closes, the keyboard goes back to the shown terminal
     /// (GTK may otherwise leave it on a header button).
     fn refocus_after(&self, dialog: &adw::Dialog) {
@@ -421,6 +439,10 @@ fn watch_events(client: Client, tx: async_channel::Sender<Msg>) {
     const PREFIXES: [&str; 6] =
         ["workspace.", "pane.", "surface.", "agent.", "task.", "notification."];
     std::thread::spawn(move || {
+        // Started from a launcher with no daemon running: start one.
+        if autostart::ensure(&client, Duration::from_secs(3)) {
+            let _ = tx.send_blocking(Msg::Changed);
+        }
         let mut backoff = Duration::from_millis(500);
         loop {
             if let Ok(events) = client.events(EventFilter::default()) {
@@ -519,7 +541,7 @@ fn move_focus(ui: &Ui, dir: Dir) {
     }
 }
 
-fn build(app: &adw::Application, client: Client) {
+fn build(app: &adw::Application, client: Client, started: std::time::Instant) {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
     gtk::style_context_add_provider_for_display(
@@ -605,6 +627,8 @@ fn build(app: &adw::Application, client: Client) {
         tasks: RefCell::new(Vec::new()),
         config: Rc::new(RefCell::new(Config::default())),
         me: RefCell::new(std::rc::Weak::new()),
+        started,
+        timed: Cell::new(!std::env::var("LMUX_GTK_TIMING").is_ok_and(|v| v == "1")),
         open: RefCell::new(HashMap::new()),
         home: std::env::var("HOME").unwrap_or_default(),
         tx: tx.clone(),
@@ -661,6 +685,7 @@ fn build(app: &adw::Application, client: Client) {
 }
 
 fn main() -> glib::ExitCode {
+    let started = std::time::Instant::now();
     let mut args = std::env::args().skip(1);
     let mut client = Client::default();
     while let Some(a) = args.next() {
@@ -686,6 +711,6 @@ fn main() -> glib::ExitCode {
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    app.connect_activate(move |app| build(app, client.clone()));
+    app.connect_activate(move |app| build(app, client.clone(), started));
     app.run_with_args::<&str>(&[])
 }

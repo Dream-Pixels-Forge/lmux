@@ -144,6 +144,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   branch (uncommitted and untracked files included): changed files with
   their line counts, and each file's diff in colour. Other workspaces show
   their uncommitted changes. Task cards in the sidebar show +/- totals.
+- The Flatpak ships the new GUI: `lmux-gui` starts `lmux-gtk`, and
+  `lmux-gui --gtk3` the GTK3 GUI for one more release. Crates are vendored
+  for the offline build (`packaging/cargo-sources.json`, generated from
+  `gui-rs/Cargo.lock` by `scripts/flatpak-cargo-sources.py`). The .deb
+  and AppImage keep the GTK3 GUI for now.
+- `lmux-gtk` starts the daemon when none is running (`LMUX_NO_AUTOSTART=1`
+  turns that off), like the GTK3 GUI. Startup with 10 panes: about 170 ms
+  measured under Xvfb, held under 300 ms by a test.
 - `lmux-gtk`: settings (Ctrl+, or the gear): theme, terminal font,
   scrollback, session saving and the shell for new panes. They are the
   daemon's config.json, changed through `config.set`; a value the daemon
