@@ -77,6 +77,24 @@ bool git_head_branch(const char *dir, char *out, size_t cap) {
 /* Live working directory                                              */
 /* ------------------------------------------------------------------ */
 
+/* True once `pid` runs a program of its own. Between fork and exec a
+ * pane's child is still a copy of the daemon, sitting in the daemon's
+ * directory: it chdirs to the workspace just before exec. Its cwd says
+ * nothing about the pane yet. (Read as the daemon's: a tick that landed in
+ * that window used to move a new workspace's cwd to the daemon's, and
+ * every pane opened after it started there.) */
+bool pid_has_execed(pid_t pid) {
+    char link[64], exe[4096], self[4096];
+    snprintf(link, sizeof link, "/proc/%d/exe", (int)pid);
+    ssize_t n = readlink(link, exe, sizeof exe - 1);
+    if (n <= 0) return false; /* gone, or not readable: no answer */
+    exe[n] = 0;
+    ssize_t m = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (m <= 0) return true;
+    self[m] = 0;
+    return strcmp(exe, self) != 0;
+}
+
 /* The working directory of the process in the foreground of `p`'s pty
  * (the shell, or whatever it runs), or false. */
 static bool pane_live_cwd(lmux_pane *p, char *out, size_t cap) {
@@ -84,6 +102,7 @@ static bool pane_live_cwd(lmux_pane *p, char *out, size_t cap) {
     pid_t pg = tcgetpgrp(p->pty_fd);
     if (pg <= 0) pg = p->child_pid;
     if (pg <= 0) return false;
+    if (!pid_has_execed(pg)) return false;
     char link[64];
     snprintf(link, sizeof link, "/proc/%d/cwd", (int)pg);
     ssize_t n = readlink(link, out, cap - 1);
