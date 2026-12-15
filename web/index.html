@@ -38,6 +38,22 @@
             <div id="notif-list" class="notif-list">Loading...</div>
         </section>
 
+        <!-- Pair a phone (approvals while away) -->
+        <section class="panel" id="pair-panel">
+            <h2>Phone approvals</h2>
+            <p class="hint">Pair a phone to answer your agents' permission prompts while
+            <code>lmux away</code> is on. The code works once, for 2 minutes.</p>
+            <button id="pair-btn">Pair a phone</button>
+            <div id="pair-out" class="pair-out" hidden>
+                <canvas id="pair-qr" width="232" height="232" aria-label="Pairing QR code"></canvas>
+                <p>Or open <code id="pair-url"></code> and enter <code id="pair-code"></code></p>
+                <p id="pair-left" class="hint"></p>
+                <p id="pair-warn" class="warn" hidden>This server only listens on this
+                computer, so a phone cannot reach it. Start it with <code>lmux web --host</code>
+                and your Tailscale address, or forward the port (see SECURITY.md).</p>
+            </div>
+        </section>
+
         <!-- Command input -->
         <section class="panel command-panel">
             <h2>Execute Command</h2>
@@ -68,6 +84,7 @@
 
     <script src="vendor/xterm/xterm.js"></script>
     <script src="vendor/xterm/addon-fit.js"></script>
+    <script src="vendor/qrcode/qrcode.js"></script>
     <script src="app.js"></script>
 </body>
 </html>

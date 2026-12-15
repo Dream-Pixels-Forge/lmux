@@ -2438,17 +2438,18 @@ int main(int argc, char **argv) {
         if (!script && access("/usr/share/lmux/web/server.py", F_OK) == 0)
             script = "/usr/share/lmux/web/server.py";
         if (!script) { fprintf(stderr, "lmux: cannot find web/server.py\n"); return 1; }
-        int port = 8080;
-        /* argv[0] is the command here (the global options were consumed):
-         * this loop started at 2 and so never saw `--port N`. */
-        for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) { port = atoi(argv[i + 1]); break; }
-        }
-        char port_str[16];
-        snprintf(port_str, sizeof(port_str), "%d", port);
-        printf("Starting lmux web dashboard on http://127.0.0.1:%d\n", port);
+        /* Pass every option through (--port, --host, --insecure-listen):
+         * server.py checks them. argv[0] is the command here. */
+        char **av = calloc((size_t)argc + 3, sizeof *av);
+        if (!av) return 1;
+        int k = 0;
+        av[k++] = "python3";
+        av[k++] = (char *)script;
+        for (int i = 1; i < argc; i++) av[k++] = argv[i];
+        av[k] = NULL;
         fflush(stdout);
-        execlp("python3", "python3", script, "--port", port_str, (char *)NULL);
+        execvp("python3", av);
+        free(av);
         perror("lmux: failed to start web server");
         return 1;
     }
@@ -2460,6 +2461,10 @@ int main(int argc, char **argv) {
         if (strcmp(command, "agent") == 0) { argc--; argv++; }
         return run_python_helper("agent_integrations.py", argc, argv, socket_path);
     }
+    /* devices [list|pair|revoke|renew]: phones paired with the approval
+     * page (gui/lmux_devices.py). */
+    if (strcmp(command, "devices") == 0 || strcmp(command, "device") == 0)
+        return run_python_helper("lmux_devices.py", argc, argv, socket_path);
     /* task new|ls|archive|rm|doctor: git worktrees as tasks
      * (gui/lmux_tasks.py). The dotted task.* commands go to the daemon. */
     if (strcmp(command, "task") == 0 || strcmp(command, "tasks") == 0)

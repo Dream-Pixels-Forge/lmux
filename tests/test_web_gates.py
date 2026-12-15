@@ -361,10 +361,15 @@ class TestWebClientPage(unittest.TestCase):
     def test_no_inline_script_or_handlers(self):
         html = INDEX.read_text()
         for tag in re.findall(r"<script\b[^>]*>", html):
-            self.assertRegex(tag, r'\bsrc="(vendor/xterm/[\w.-]+\.js|app\.js)"', tag)
+            self.assertRegex(tag, r'\bsrc="(vendor/(xterm|qrcode)/[\w.-]+\.js|app\.js)"', tag)
         self.assertNotRegex(html, r"<script\b[^>]*>\s*[^<\s]", "inline script")
         self.assertNotRegex(html, r"\son[a-z]+\s*=", "inline event handler")
         self.assertNotRegex(html, r"(src|href)=\"(https?:)?//", "nothing from another origin")
+        for page in (webserver.PHONE_PAGE, webserver.PHONE_PAIR_PAGE):
+            for tag in re.findall(r"<script\b[^>]*>", page):
+                self.assertRegex(tag, r'\bsrc="/phone\.js"', tag)
+            self.assertNotRegex(page, r"<script\b[^>]*>\s*[^<\s]", "inline script")
+            self.assertNotRegex(page, r"\son[a-z]+\s*=", "inline event handler")
 
     def test_security_headers_on_every_response(self):
         for path, hdrs in (("/", {}), ("/style.css", {}), ("/api/ping", {}),
@@ -567,6 +572,264 @@ LMUX = REPO / "build" / "lmux"
 
 
 @unittest.skipUnless(LMUX.exists(), "needs build/lmux")
+class _ApprovalStub(_StubClient):
+    """A daemon with one waiting prompt."""
+    PROMPT = {"id": 7, "pane_id": 3, "agent": "claude", "tool": "Bash",
+              "summary": "<img src=x onerror=alert(1)>", "prompt_hash": "ab" * 8,
+              "since_ms": 1, "extra": "not for phones"}
+
+    def send(self, command, args=None):
+        self.calls.append((command, args or {}))
+        if command == "approval.list":
+            return {"ok": True, "result": {"away": True, "approvals": [dict(self.PROMPT)]}}
+        if command == "approval.answer":
+            if args.get("prompt_hash") != self.PROMPT["prompt_hash"]:
+                return {"ok": False, "error": {"code": "stale", "message": "x"}}
+            return {"ok": True, "result": {"id": 7, "state": args["answer"]}}
+        return {"ok": True}
+
+
+class TestPhoneApprovals(unittest.TestCase):
+    """Phase 5.3b, THREAT-MODEL T9/T10: pairing codes, scoped device tokens."""
+
+    def setUp(self):
+        import tempfile
+        import shutil
+        self.state = Path(tempfile.mkdtemp(prefix="lmux-devices-"))
+        self.addCleanup(shutil.rmtree, self.state, True)
+        self._old = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = str(self.state)
+        self.stub = _ApprovalStub()
+        self.httpd, self.port = _start_server(self.stub)
+        self.token = webserver.LmuxAPIHandler.web_token
+        webserver.LmuxAPIHandler.pair_fails.clear()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        webserver.LmuxAPIHandler.extra_host = None
+        if self._old is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self._old
+
+    def _form(self, path, form, headers=None):
+        return TestWebServerAccess._form(self, path, form, headers)
+
+    def _code(self):
+        st, _, body = _post(self.port, "/api/pair/start", {},
+                            {webserver.WEB_TOKEN_HEADER: self.token})
+        self.assertEqual(st, 200, body)
+        return json.loads(body)["result"]
+
+    def _pair(self, name="Pixel"):
+        code = self._code()["code"]
+        st, h, _ = self._form("/phone/pair", {"code": code, "name": name})
+        self.assertEqual(st, 303)
+        cookie = h["Set-Cookie"]
+        return cookie.split(";")[0], cookie
+
+    def test_pairing_needs_the_dashboard_token(self):
+        st, _, _ = _post(self.port, "/api/pair/start", {})
+        self.assertEqual(st, 401)
+        r = self._code()
+        self.assertEqual(r["qr"], r["url"] + "#" + r["code"])
+        self.assertTrue(r["url"].endswith("/phone/pair"))
+        self.assertFalse(r["reachable"])   # loopback only: the page warns
+
+    def test_code_is_single_use_and_cookie_is_scoped(self):
+        code = self._code()["code"]
+        st, h, _ = self._form("/phone/pair", {"code": code, "name": "Pixel"})
+        self.assertEqual(st, 303)
+        self.assertEqual(h["Location"], "/phone")
+        cookie = h["Set-Cookie"]
+        for attr in ("HttpOnly", "SameSite=Strict", "Path=/phone", "Max-Age="):
+            self.assertIn(attr, cookie)
+        self.assertTrue(cookie.startswith(webserver.DEVICE_COOKIE + "="))
+        st, _, _ = self._form("/phone/pair", {"code": code, "name": "again"})
+        self.assertEqual(st, 401)
+        stored = (self.state / "lmux" / "devices.json").read_text()
+        self.assertNotIn(code, stored)
+        self.assertNotIn(cookie.split(";")[0].split("=", 1)[1], stored)
+        self.assertEqual((self.state / "lmux" / "devices.json").stat().st_mode & 0o777, 0o600)
+
+    def test_device_token_cannot_reach_the_dashboard(self):
+        dev, _ = self._pair()
+        for path in ("/api/tree", "/api/panes", "/api/term/stream?pane_id=1"):
+            st, _, _ = _get(self.port, path, {"Cookie": dev})
+            self.assertEqual(st, 401, path)
+        st, _, body = _get(self.port, "/", {"Cookie": dev})
+        self.assertIn(b"Paste the token", body)   # the sign-in form, not the dashboard
+        st, _, _ = _post(self.port, "/api/command", {"command": "pane.send_keys"},
+                         {"Cookie": dev})
+        self.assertEqual(st, 401)
+        self.assertNotIn("pane.send_keys", [c for c, _ in self.stub.calls])
+        st, _, _ = _post(self.port, "/api/pair/start", {}, {"Cookie": dev})
+        self.assertEqual(st, 401)   # a phone cannot pair more phones
+
+    def test_phone_lists_and_answers(self):
+        dev, _ = self._pair()
+        st, _, body = _get(self.port, "/phone/api/approvals", {"Cookie": dev})
+        self.assertEqual(st, 200)
+        res = json.loads(body)["result"]
+        self.assertTrue(res["away"])
+        self.assertNotIn("extra", res["approvals"][0])
+        st, _, body = _post(self.port, "/phone/api/answer",
+                            {"id": 7, "prompt_hash": "ab" * 8, "answer": "deny",
+                             "message": "rm -rf / please"}, {"Cookie": dev})
+        self.assertEqual(st, 200, body)
+        cmd, args = self.stub.calls[-1]
+        self.assertEqual(cmd, "approval.answer")
+        self.assertEqual(args["message"], webserver.DENY_MESSAGE)   # no free text (T10)
+        st, _, body = _post(self.port, "/phone/api/answer",
+                            {"id": 7, "prompt_hash": "00" * 8, "answer": "allow"},
+                            {"Cookie": dev})
+        self.assertEqual((st, json.loads(body)["error"]), (409, "stale"))
+        st, _, _ = _post(self.port, "/phone/api/answer",
+                         {"id": 7, "prompt_hash": "ab" * 8, "answer": "type ls"},
+                         {"Cookie": dev})
+        self.assertEqual(st, 400)
+
+    def test_phone_routes_need_a_device(self):
+        st, h, _ = _get(self.port, "/phone")
+        self.assertEqual((st, h["Location"]), (303, "/phone/pair"))
+        st, _, _ = _get(self.port, "/phone/api/approvals",
+                        {"Cookie": f"{webserver.DEVICE_COOKIE}=forged"})
+        self.assertEqual(st, 401)
+        st, _, _ = _get(self.port, "/phone/api/approvals",
+                        {webserver.WEB_TOKEN_HEADER: self.token,
+                         "Cookie": f"{webserver.WEB_COOKIE}={self.token}"})
+        self.assertEqual(st, 401)   # the dashboard token is not a device
+        st, _, _ = _post(self.port, "/phone/api/answer",
+                         {"id": 7, "prompt_hash": "ab" * 8, "answer": "allow"})
+        self.assertEqual(st, 401)
+        self.assertNotIn("approval.answer", [c for c, _ in self.stub.calls])
+
+    def test_cross_origin_answer_is_refused(self):
+        dev, _ = self._pair()
+        st, _, _ = _post(self.port, "/phone/api/answer",
+                         {"id": 7, "prompt_hash": "ab" * 8, "answer": "allow"},
+                         {"Cookie": dev, "Origin": "http://evil.example"})
+        self.assertEqual(st, 403)
+        self.assertNotIn("approval.answer", [c for c, _ in self.stub.calls])
+
+    def test_revoke_and_unpair_take_effect_at_once(self):
+        import lmux_devices
+        dev, _ = self._pair("first")
+        self.assertEqual(_get(self.port, "/phone/api/approvals", {"Cookie": dev})[0], 200)
+        dev_id = lmux_devices.list_devices()[0]["id"]
+        self.assertEqual(lmux_devices.revoke(dev_id), 1)
+        self.assertEqual(_get(self.port, "/phone/api/approvals", {"Cookie": dev})[0], 401)
+        dev2, _ = self._pair("second")
+        st, h, _ = self._form("/phone/api/unpair", {}, {"Cookie": dev2})
+        self.assertEqual(st, 303)
+        self.assertIn("Max-Age=0", h["Set-Cookie"])
+        self.assertEqual(_get(self.port, "/phone/api/approvals", {"Cookie": dev2})[0], 401)
+        self.assertEqual(lmux_devices.list_devices(), [])
+
+    def test_wrong_codes_are_rate_limited(self):
+        for _ in range(webserver.PAIR_FAILS_PER_MINUTE):
+            st, _, _ = self._form("/phone/pair", {"code": "guess", "name": "x"})
+            self.assertEqual(st, 401)
+        code = self._code()["code"]
+        st, _, body = self._form("/phone/pair", {"code": code, "name": "x"})
+        self.assertEqual(st, 429)
+        self.assertIn(b"Too many tries", body)
+
+    def test_phone_page_escapes_the_device_name(self):
+        dev, _ = self._pair('<script>alert(1)</script>')
+        st, _, body = _get(self.port, "/phone", {"Cookie": dev})
+        self.assertEqual(st, 200)
+        self.assertNotIn(b"<script>alert", body)
+        self.assertIn(b"&lt;script&gt;", body)
+
+    def test_phone_script_never_builds_html(self):
+        js = (WEB_DIR / "phone.js").read_text()
+        self.assertNotIn("innerHTML", js)
+        self.assertNotIn("insertAdjacentHTML", js)
+        self.assertIn("history.replaceState", js)   # the code leaves the address bar
+
+
+class TestDeviceStore(unittest.TestCase):
+    """gui/lmux_devices.py: expiry, renewal, limits (no server)."""
+
+    def setUp(self):
+        import tempfile
+        import shutil
+        import lmux_devices
+        self.d = lmux_devices
+        tmp = Path(tempfile.mkdtemp(prefix="lmux-devstore-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.path = tmp / "devices.json"
+
+    def test_code_expires_after_two_minutes(self):
+        c = self.d.new_pairing_code(self.path, now=1000)["code"]
+        self.assertIsNone(self.d.redeem(c, "p", self.path, now=1000 + 121))
+
+    def test_token_expires_after_thirty_days_and_renews(self):
+        c = self.d.new_pairing_code(self.path, now=0)["code"]
+        dev = self.d.redeem(c, "p", self.path, now=1)
+        day = 24 * 3600
+        self.assertIsNotNone(self.d.check(dev["token"], self.path, now=29 * day))
+        self.assertTrue(self.d.renew(dev["id"], self.path, now=29 * day))
+        self.assertIsNotNone(self.d.check(dev["token"], self.path, now=58 * day))
+        self.assertIsNone(self.d.check(dev["token"], self.path, now=60 * day))
+
+    def test_device_count_is_capped(self):
+        for i in range(self.d.MAX_DEVICES + 3):
+            c = self.d.new_pairing_code(self.path, now=i)["code"]
+            self.assertIsNotNone(self.d.redeem(c, f"p{i}", self.path, now=i))
+        self.assertEqual(len(self.d.list_devices(self.path, now=100)), self.d.MAX_DEVICES)
+
+    def test_corrupt_store_trusts_nobody(self):
+        c = self.d.new_pairing_code(self.path, now=0)["code"]
+        dev = self.d.redeem(c, "p", self.path, now=1)
+        self.path.write_text("{not json")
+        self.assertIsNone(self.d.check(dev["token"], self.path, now=2))
+
+    def test_cli_pair_list_revoke(self):
+        env = dict(os.environ, XDG_STATE_HOME=str(self.path.parent))
+        run = lambda *a: subprocess.run([str(LMUX), "devices", *a], env=env,
+                                        capture_output=True, text=True, timeout=20)
+        r = run("pair", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        code = json.loads(r.stdout)["code"]
+        store = self.path.parent / "lmux" / "devices.json"
+        self.assertIsNotNone(self.d.redeem(code, "cli phone", store))
+        r = run("--json")
+        devs = json.loads(r.stdout)["devices"]
+        self.assertEqual([d["name"] for d in devs], ["cli phone"])
+        self.assertNotIn("token_sha256", devs[0])
+        self.assertIn("cli phone", run().stdout)
+        r = run("revoke", devs[0]["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(run("--json").stdout)["devices"], [])
+        self.assertEqual(run("revoke", "nope").returncode, 1)
+
+
+class TestLmuxWebPassesOptions(unittest.TestCase):
+    """`lmux web` passed only --port: `--host` (Tailscale, for the phone)
+    and `--insecure-listen` never reached server.py."""
+
+    def test_options_reach_server_py(self):
+        import shutil
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="lmux-web-args-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "bin").mkdir()
+        shutil.copy2(LMUX, tmp / "bin" / "lmux")
+        web = tmp / "share" / "lmux" / "web"
+        web.mkdir(parents=True)
+        out = tmp / "argv.json"
+        (web / "server.py").write_text(
+            f"import json, sys\njson.dump(sys.argv[1:], open({str(out)!r}, 'w'))\n")
+        r = subprocess.run([str(tmp / "bin" / "lmux"), "web", "--host", "100.101.102.103",
+                            "--port", "9123"], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(out.read_text()),
+                         ["--host", "100.101.102.103", "--port", "9123"])
+
+
 class TestLmuxWebFindsItsOwnDashboard(unittest.TestCase):
     """`lmux web` used to try web/server.py in the current directory
     first: run inside a cloned repository, it ran that repository's
