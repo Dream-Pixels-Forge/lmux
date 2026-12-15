@@ -289,6 +289,16 @@ are Python modules; only bundled ones load without approval.
   the diff view and task totals do not run local git on them. Threat
   model: THREAT-MODEL.md.
 
+The web client (`web/server.py`, `lmux web`) is a small HTTP server on
+loopback (or a Tailscale address; anything else needs `--insecure-listen`).
+Every request must name it in `Host`; everything but the sign-in form needs
+the token, as a header or the cookie signing in sets; a browser POST must
+carry its `Origin`; every response has a strict CSP (scripts only from
+itself: `app.js` and the vendored xterm.js). A pane in the browser is one
+more view of it: `GET /api/term/stream` attaches in stream mode and relays
+the output as server-sent events; keys and sizes come back as POSTs. See
+THREAT-MODEL.md.
+
 Optional add-ons that are not part of the daemon live in `extensions/`
 (for example `extensions/feeds`, calendar and email feeds).
 
@@ -302,7 +312,7 @@ src/browser.c       daemon-side browser command stub (rendering is in the GUI)
 gui/                Python GTK3 GUI (gui/gtk4/: experimental GTK4 port)
 gui-rs/             the new GUI in Rust: client/ (daemon protocol), app/ (GTK4)
 extensions/         optional add-ons, not installed by default
-web/                standalone web dashboard (`lmux web`)
+web/                web client (`lmux web`): server.py, app.js, vendored xterm.js
 tests/              C unit tests (test_*.c), Python integration suite
                     (test_integration.py), headless GUI tests
 scripts/            build / test / package scripts (Node)

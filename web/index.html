@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>lmux dashboard</title>
-    <meta name="lmux-token" content="__LMUX_WEB_TOKEN__">
+    <link rel="stylesheet" href="vendor/xterm/xterm.css">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -43,11 +43,22 @@
             <h2>Execute Command</h2>
             <div class="command-input">
                 <input type="text" id="cmd-input" placeholder="e.g. workspace.list" />
-                <button id="cmd-btn" onclick="executeCommand()">Run</button>
+                <button id="cmd-btn">Run</button>
             </div>
             <pre id="cmd-output" class="cmd-output"></pre>
         </section>
     </main>
+
+    <!-- Terminal -->
+    <section class="panel terminal-panel">
+        <h2>Terminal</h2>
+        <div class="terminal-bar">
+            <select id="term-pane" aria-label="Pane"></select>
+            <button id="term-open">Open</button>
+            <span id="term-status" class="term-status">Pick a pane</span>
+        </div>
+        <div id="term" class="term"></div>
+    </section>
 
     <!-- Event log -->
     <section class="panel event-panel">
@@ -55,228 +66,8 @@
         <div id="events" class="events">Waiting for events...</div>
     </section>
 
-    <script>
-    // ── API helpers ──────────────────────────────────────
-
-    // ISS-0021: escape daemon-controlled strings before innerHTML.
-    // Daemon strings derive from terminal output (OSC titles, branch
-    // names), so they must never hit the DOM raw (stored-XSS).
-    function esc(s) {
-        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    }
-
-    function webToken() {
-        const m = document.querySelector('meta[name="lmux-token"]');
-        return m ? m.content : '';
-    }
-
-    async function api(path, options = {}) {
-        // ISS-0018: per-boot POST token, injected same-origin by the
-        // server (meta tag). Cross-origin pages cannot read it (no ACAO).
-        options.headers = Object.assign(
-            { 'X-Lmux-Token': webToken() }, options.headers || {});
-        try {
-            const resp = await fetch(path, options);
-            return await resp.json();
-        } catch (e) {
-            return { ok: false, error: e.message };
-        }
-    }
-
-    // ── Workspace tree ───────────────────────────────────
-
-    async function loadTree() {
-        const data = await api('/api/tree');
-        const el = document.getElementById('tree-content');
-        if (!data.ok) {
-            el.innerHTML = `<span class="error">${esc(data.error || 'Failed to load')}</span>`;
-            return;
-        }
-        const tree = data.result || data;
-        el.innerHTML = renderTree(tree);
-    }
-
-    function renderTree(node, depth = 0) {
-        if (!node) return '';
-        const indent = '  '.repeat(depth);
-        let html = '';
-
-        if (node.workspaces) {
-            for (const ws of node.workspaces) {
-                html += `<div class="tree-node workspace">${indent}<span class="icon">📁</span> ${esc(ws.title || 'WS-' + ws.id)}</div>`;
-                if (ws.surfaces) {
-                    for (const sf of ws.surfaces) {
-                        html += `<div class="tree-node surface">${indent}  <span class="icon">📄</span> ${esc(sf.title || 'Surface ' + sf.id)}</div>`;
-                        if (sf.panes) {
-                            for (const pane of sf.panes) {
-                                html += `<div class="tree-node pane">${indent}    <span class="icon">💻</span> Pane ${esc(pane.id)}</div>`;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return html || '<span class="empty">No workspaces</span>';
-    }
-
-    // ── Workspaces ───────────────────────────────────────
-
-    async function loadWorkspaces() {
-        const data = await api('/api/workspaces');
-        const el = document.getElementById('ws-list');
-        if (!data.ok) {
-            el.innerHTML = `<span class="error">${esc(data.error || 'Failed to load')}</span>`;
-            return;
-        }
-        const ws = data.result || data;
-        const list = ws.workspaces || [];
-        if (list.length === 0) {
-            el.innerHTML = '<span class="empty">No workspaces</span>';
-            return;
-        }
-        el.innerHTML = list.map(w =>
-            `<div class="ws-item">
-                <span class="ws-title">${esc(w.title || 'WS-' + w.id)}</span>
-                <span class="ws-id">#${esc(w.id)}</span>
-                ${w.git_branch ? `<span class="ws-branch">${esc(w.git_branch)}</span>` : ''}
-            </div>`
-        ).join('');
-    }
-
-    // ── Agents ───────────────────────────────────────────
-
-    async function loadAgents() {
-        const data = await api('/api/agents');
-        const el = document.getElementById('agents-list');
-        if (!data.ok) {
-            el.innerHTML = `<span class="error">${esc(data.error || 'Failed to load')}</span>`;
-            return;
-        }
-        const result = data.result || data;
-        const agents = result.agents || [];
-        if (agents.length === 0) {
-            el.innerHTML = '<span class="empty">No agents running</span>';
-            return;
-        }
-        el.innerHTML = agents.map(a =>
-            `<div class="agent-item">
-                <span class="agent-name">${esc(a.name || a.id)}</span>
-                <span class="agent-status">${esc(a.status || 'unknown')}</span>
-            </div>`
-        ).join('');
-    }
-
-    // ── Notifications ────────────────────────────────────
-
-    async function loadNotifications() {
-        const data = await api('/api/notifications');
-        const el = document.getElementById('notif-list');
-        if (!data.ok) {
-            el.innerHTML = `<span class="error">${esc(data.error || 'Failed to load')}</span>`;
-            return;
-        }
-        const result = data.result || data;
-        const notifs = result.notifications || [];
-        if (notifs.length === 0) {
-            el.innerHTML = '<span class="empty">No notifications</span>';
-            return;
-        }
-        el.innerHTML = notifs.slice(0, 20).map(n =>
-            `<div class="notif-item ${n.read ? 'read' : 'unread'}">
-                <span class="notif-text">${esc(n.text || n.message || '')}</span>
-                <span class="notif-ws">WS-${esc(n.workspace_id || '?')}</span>
-            </div>`
-        ).join('');
-    }
-
-    // ── Command execution ────────────────────────────────
-
-    async function executeCommand() {
-        const input = document.getElementById('cmd-input');
-        const output = document.getElementById('cmd-output');
-        const cmd = input.value.trim();
-        if (!cmd) return;
-
-        output.textContent = 'Executing...';
-        const data = await api('/api/command', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ command: cmd, args: {} })
-        });
-        output.textContent = JSON.stringify(data, null, 2);
-    }
-
-    // Allow Enter key to execute
-    document.getElementById('cmd-input').addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') executeCommand();
-    });
-
-    // ── Event stream (SSE) ──────────────────────────────
-
-    function connectEvents() {
-        const el = document.getElementById('events');
-        const statusEl = document.getElementById('status');
-
-        const source = new EventSource('/api/events');
-
-        source.onopen = () => {
-            statusEl.textContent = 'Connected';
-            statusEl.className = 'status connected';
-        };
-
-        source.onmessage = (event) => {
-            try {
-                const data = JSON.parse(event.data);
-                const line = document.createElement('div');
-                line.className = 'event-line';
-                line.textContent = `[${new Date().toLocaleTimeString()}] ${data.type || 'event'}: ${data.name || JSON.stringify(data).slice(0, 100)}`;
-                el.appendChild(line);
-
-                // Keep only last 100 events
-                while (el.children.length > 100) {
-                    el.removeChild(el.firstChild);
-                }
-
-                // Auto-scroll
-                el.scrollTop = el.scrollHeight;
-
-                // Refresh data on relevant events
-                if (data.name && (data.name.includes('workspace') || data.name.includes('surface'))) {
-                    loadTree();
-                    loadWorkspaces();
-                }
-            } catch (e) {
-                // Ignore parse errors (keepalive pings)
-            }
-        };
-
-        source.onerror = () => {
-            statusEl.textContent = 'Disconnected';
-            statusEl.className = 'status disconnected';
-        };
-    }
-
-    // ── Init ─────────────────────────────────────────────
-
-    async function init() {
-        await Promise.all([
-            loadTree(),
-            loadWorkspaces(),
-            loadAgents(),
-            loadNotifications()
-        ]);
-        connectEvents();
-
-        // Refresh data every 10 seconds
-        setInterval(() => {
-            loadTree();
-            loadWorkspaces();
-            loadAgents();
-            loadNotifications();
-        }, 10000);
-    }
-
-    init();
-    </script>
+    <script src="vendor/xterm/xterm.js"></script>
+    <script src="vendor/xterm/addon-fit.js"></script>
+    <script src="app.js"></script>
 </body>
 </html>

@@ -148,6 +148,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- The web client has a terminal: pick a pane, open it, type (vendored
+  xterm.js 5.5, no CDN). It is one more view of the pane, next to the
+  desktop's. The page is served with a strict Content-Security-Policy (no
+  inline script; the dashboard's script moved to `web/app.js`), cannot be
+  framed, and carries no token (the sign-in cookie authenticates). The
+  server listens on loopback, a Tailscale address, or anything else only
+  with `--insecure-listen`; idle connections close after 30 s.
 - A pane can be viewed by several clients at once (up to 8): the desktop
   GUI, `lmux-gtk --remote` from another machine, the web client. Output
   goes to all of them and keys come from any; the size a view changed to

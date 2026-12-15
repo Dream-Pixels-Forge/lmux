@@ -5,18 +5,21 @@ Fast, daemon-free: exercises web/server.py over loopback HTTP with a stub
 daemon client, and asserts on web/index.html content + esc() behavior via node.
 """
 import http.client
+import time
+import os
+import base64
 import json
 import re
 import subprocess
 import threading
 import unittest
 import urllib.parse
-from http.server import HTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 WEB_DIR = REPO / "web"
 INDEX = WEB_DIR / "index.html"
+APP = WEB_DIR / "app.js"  # the page's script (no inline script: CSP)
 
 import sys
 sys.path.insert(0, str(REPO / "web"))
@@ -48,7 +51,9 @@ class _StubClient:
 
 def _start_server(stub):
     webserver.LmuxAPIHandler.client = stub
-    httpd = HTTPServer(("127.0.0.1", 0), webserver.LmuxAPIHandler)
+    # The real server's class: one thread per request (a terminal stream
+    # stays open while its input arrives on other requests).
+    httpd = webserver.ThreadedHTTPServer(("127.0.0.1", 0), webserver.LmuxAPIHandler)
     port = httpd.server_address[1]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
@@ -85,7 +90,7 @@ def _extract_esc_source(html):
 
 
 def _node_esc(payload):
-    html = INDEX.read_text()
+    html = APP.read_text()
     m = re.search(r"function esc\(s\).*?return String\(s\).*?;\s*\}", html, re.S)
     if not m:
         return None
@@ -100,9 +105,8 @@ class TestDashboardXSS(unittest.TestCase):
     """ISS-0021: daemon-controlled strings must never hit innerHTML raw."""
 
     def test_escape_helper_exists(self):
-        html = INDEX.read_text()
-        self.assertIn("function esc(", html,
-                      "index.html must define an esc() helper")
+        js = APP.read_text()
+        self.assertIn("function esc(", js, "app.js must define an esc() helper")
 
     def test_escape_helper_escapes_all_five_chars(self):
         for evil in EVIL_NAMES:
@@ -118,8 +122,7 @@ class TestDashboardXSS(unittest.TestCase):
                          "&amp;&lt;&gt;&quot;&#39;")
 
     def test_no_raw_daemon_interpolation_in_renderers(self):
-        html = INDEX.read_text()
-        script = html.split("<script>", 1)[1]
+        script = APP.read_text()
         # Every ${...} interpolation that touches daemon-controlled fields
         # (title/name/text/message/branch/status/error/id) must go through esc(.
         daemon_pat = re.compile(
@@ -223,9 +226,10 @@ class TestWebServerGates(unittest.TestCase):
         self.assertIn(status, (401, 403),
                       "token via query string must be rejected")
 
-    def test_index_needs_sign_in_and_only_then_carries_the_token(self):
+    def test_index_needs_sign_in_and_never_carries_the_token(self):
         """Another local user can reach the port: "/" must not hand them
-        the token. Signed in, the page carries it for its own scripts."""
+        the token. Signed in, the page needs none either (the cookie
+        authenticates), so it carries none."""
         token = webserver.LmuxAPIHandler.web_token
         status, _, body = _get(self.port, "/")
         self.assertEqual(status, 200)
@@ -234,8 +238,8 @@ class TestWebServerGates(unittest.TestCase):
         status, _, body = _get(self.port, "/",
                                headers={"Cookie": f"lmux_web={token}"})
         self.assertEqual(status, 200)
-        self.assertIn(token.encode(), body)
-
+        self.assertIn(b'id="term"', body)
+        self.assertNotIn(token.encode(), body)
 
 class TestWebServerAccess(unittest.TestCase):
     """Phase 5 threat model, T1-T3: DNS rebinding, other local users,
@@ -339,6 +343,224 @@ class TestWebServerAccess(unittest.TestCase):
                             headers={"Host": f"box.tailnet.ts.net:{self.port}"})
         self.assertEqual(status, 200)
 
+
+
+
+class TestWebClientPage(unittest.TestCase):
+    """Phase 5.2 (THREAT-MODEL.md T6, T7): the page runs only scripts from
+    this origin, cannot be framed, and loads nothing from elsewhere."""
+
+    def setUp(self):
+        self.stub = _StubClient()
+        self.httpd, self.port = _start_server(self.stub)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def test_no_inline_script_or_handlers(self):
+        html = INDEX.read_text()
+        for tag in re.findall(r"<script\b[^>]*>", html):
+            self.assertRegex(tag, r'\bsrc="(vendor/xterm/[\w.-]+\.js|app\.js)"', tag)
+        self.assertNotRegex(html, r"<script\b[^>]*>\s*[^<\s]", "inline script")
+        self.assertNotRegex(html, r"\son[a-z]+\s*=", "inline event handler")
+        self.assertNotRegex(html, r"(src|href)=\"(https?:)?//", "nothing from another origin")
+
+    def test_security_headers_on_every_response(self):
+        for path, hdrs in (("/", {}), ("/style.css", {}), ("/api/ping", {}),
+                           ("/nope", {}), ("/api/tree", {})):
+            status, h, _ = _get(self.port, path, headers=hdrs)
+            csp = h.get("Content-Security-Policy", "")
+            self.assertEqual(csp, webserver.CSP, f"{path} ({status})")
+            self.assertEqual(h.get("X-Frame-Options"), "DENY", path)
+            self.assertEqual(h.get("X-Content-Type-Options"), "nosniff", path)
+            # Not no-referrer: under it browsers send "Origin: null" on
+            # form POSTs, and the Origin check refused the sign-in form.
+            self.assertEqual(h.get("Referrer-Policy"), "same-origin", path)
+        script_src = re.search(r"script-src ([^;]*)", webserver.CSP).group(1)
+        self.assertEqual(script_src.strip(), "'self'", "no inline or eval'd script")
+        self.assertIn("frame-ancestors 'none'", webserver.CSP)
+
+    def test_vendored_terminal_is_served_from_here(self):
+        for path, kind in (("/vendor/xterm/xterm.js", "javascript"),
+                           ("/vendor/xterm/addon-fit.js", "javascript"),
+                           ("/vendor/xterm/xterm.css", "css"),
+                           ("/app.js", "javascript")):
+            status, h, body = _get(self.port, path)
+            self.assertEqual(status, 200, path)
+            self.assertIn(kind, h.get("Content-Type", ""), path)
+            self.assertTrue(body)
+        # No clipboard or links addon is vendored (T6).
+        names = sorted(p.name for p in (WEB_DIR / "vendor" / "xterm").iterdir())
+        self.assertEqual(names, ["LICENSE", "README.md", "addon-fit.js", "xterm.css", "xterm.js"])
+
+    def test_terminal_output_never_becomes_html(self):
+        js = APP.read_text()
+        term = js[js.index("// ── Terminal"):]
+        self.assertNotIn("innerHTML", term)
+        self.assertIn("term.write(b64decode(e.data))", term)
+
+
+class TestListenPolicy(unittest.TestCase):
+    """THREAT-MODEL.md D1/T5: loopback; beyond it only Tailscale, or an
+    explicit --insecure-listen."""
+
+    def test_policy(self):
+        ok = webserver.listen_allowed
+        for host in ("127.0.0.1", "localhost", "::1"):
+            self.assertEqual(ok(host), (True, "loopback"), host)
+        for host in ("100.101.102.103", "100.64.0.1", "fd7a:115c:a1e0::1"):
+            self.assertEqual(ok(host), (True, "tailscale"), host)
+        for host in ("0.0.0.0", "192.168.1.5", "10.0.0.2", "100.128.0.1", "::",
+                     "box.example", "fd00::1"):
+            allowed, why = ok(host)
+            self.assertFalse(allowed, host)
+            self.assertIn("insecure-listen", why)
+            self.assertEqual(ok(host, insecure=True), (True, "insecure"), host)
+
+    def test_main_refuses_a_lan_address(self):
+        r = subprocess.run([sys.executable, str(WEB_DIR / "server.py"), "--host", "0.0.0.0",
+                            "--port", "0"], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("refusing to listen on 0.0.0.0", r.stderr)
+
+
+def _sse_events(resp):
+    """Yield (event, data) from a server-sent-events response."""
+    event, data = "message", []
+    while True:
+        line = resp.fp.readline()
+        if not line:
+            return
+        line = line.decode().rstrip("\r\n")
+        if line.startswith(":"):
+            continue
+        if not line:
+            if data:
+                yield event, "\n".join(data)
+            event, data = "message", []
+        elif line.startswith("event: "):
+            event = line[7:]
+        elif line.startswith("data: "):
+            data.append(line[6:])
+        elif line == "data:":
+            data.append("")
+
+
+LMUX_BIN = REPO / "build" / "lmux"
+
+
+@unittest.skipUnless(LMUX_BIN.exists(), "needs build/lmux")
+class TestWebTerminal(unittest.TestCase):
+    """A pane in the browser: the dashboard attaches to it as a stream
+    (pane.attach mode "stream") next to any other view."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        from daemon_client import DaemonClient
+        cls.tmp = Path(tempfile.mkdtemp(prefix="lmux-webterm-"))
+        cls.sock = cls.tmp / "lmux.sock"
+        env = dict(os.environ, HOME=str(cls.tmp), XDG_RUNTIME_DIR=str(cls.tmp),
+                   XDG_CONFIG_HOME=str(cls.tmp / "c"), XDG_DATA_HOME=str(cls.tmp / "d"),
+                   SHELL="/bin/sh", PS1="$ ")
+        env.pop("LMUX_HTTP_PORT", None)
+        cls.daemon = subprocess.Popen([str(LMUX_BIN), "--socket", str(cls.sock), "daemon"],
+                                      env=env, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10
+        while not cls.sock.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        cls.client = DaemonClient(str(cls.sock))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.daemon.terminate()
+        cls.daemon.wait(5)
+        import shutil
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.httpd, self.port = _start_server(self.client)
+        self.token = webserver.LmuxAPIHandler.web_token
+        self.cookie = {"Cookie": f"lmux_web={self.token}"}
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def _pane(self):
+        status, _, body = _get(self.port, "/api/panes", headers=self.cookie)
+        self.assertEqual(status, 200)
+        panes = json.loads(body)["result"]["panes"]
+        self.assertTrue(panes)
+        return panes[0]["id"]
+
+    def _open(self, pane):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", f"/api/term/stream?pane_id={pane}", headers=self.cookie)
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Content-Type"), "text/event-stream")
+        events = _sse_events(resp)
+        kind, sid = next(events)
+        self.assertEqual(kind, "session")
+        return conn, events, sid
+
+    def _post(self, path, body, headers=None):
+        return _post(self.port, path, body, headers={**self.cookie, **(headers or {})})
+
+    def _until(self, events, needle, timeout=8):
+        seen = b""
+        deadline = time.time() + timeout
+        for kind, data in events:
+            if kind == "out":
+                seen += base64.b64decode(data)
+            if needle in seen or time.time() > deadline:
+                break
+        return seen
+
+    def test_type_read_and_resize_through_the_browser(self):
+        conn, events, sid = self._open(self._pane())
+        try:
+            status, _, _ = self._post("/api/term/input",
+                                      {"session": sid, "data": base64.b64encode(
+                                          b"echo WEB_$((40+2))\n").decode()})
+            self.assertEqual(status, 200)
+            self.assertIn(b"WEB_42", self._until(events, b"WEB_42"))
+            status, _, _ = self._post("/api/term/resize", {"session": sid, "cols": 101, "rows": 33})
+            self.assertEqual(status, 200)
+            time.sleep(0.3)
+            self._post("/api/term/input", {"session": sid, "data": base64.b64encode(
+                b"stty size\n").decode()})
+            self.assertIn(b"33 101", self._until(events, b"33 101"))
+        finally:
+            conn.close()
+
+    def test_strangers_cannot_type(self):
+        conn, events, sid = self._open(self._pane())
+        frame = {"session": sid, "data": base64.b64encode(b"echo NOPE\n").decode()}
+        try:
+            status, _, _ = _post(self.port, "/api/term/input", frame)  # no cookie
+            self.assertEqual(status, 401)
+            status, _, _ = self._post("/api/term/input", frame,
+                                      headers={"Origin": "http://evil.example"})
+            self.assertEqual(status, 403)
+            status, _, _ = self._post("/api/term/input", {**frame, "session": "guess"})
+            self.assertEqual(status, 404)
+            status, _, _ = _get(self.port, f"/api/term/stream?pane_id=1")  # no cookie
+            self.assertEqual(status, 401)
+            status, _, _ = self._post("/api/term/resize", {"session": sid, "cols": 0, "rows": 5})
+            self.assertEqual(status, 400)
+        finally:
+            conn.close()
+
+    def test_a_missing_pane_is_a_404_not_a_stream(self):
+        status, _, _ = _get(self.port, "/api/term/stream?pane_id=987654", headers=self.cookie)
+        self.assertEqual(status, 404)
+        status, _, _ = _get(self.port, "/api/term/stream?pane_id=x", headers=self.cookie)
+        self.assertEqual(status, 400)
 
 
 LMUX = REPO / "build" / "lmux"

@@ -140,6 +140,18 @@ lmux-gtk --remote user@host
 
 lmux opens no network port for this: SSH carries it. If the connection
 drops, the agents keep running on that machine and the window reconnects.
+
+### Web client
+
+```bash
+lmux web            # http://127.0.0.1:8080, prints the sign-in token
+```
+
+The dashboard has a terminal: pick a pane, open it, type. It listens on
+loopback only. From another device, reach it through a tunnel you already
+trust: `ssh -L 8080:127.0.0.1:8080 host`, or Tailscale
+(`python3 web/server.py --host <your 100.x address>`). Any other address
+needs `--insecure-listen` and is plain HTTP. See THREAT-MODEL.md.
 The Flatpak ships the new GUI; the .deb and AppImage still ship the GTK3 GUI.
 
 ### Install (Debian/Ubuntu)
