@@ -23,6 +23,7 @@ mod fuzzy;
 mod layout;
 mod markers;
 mod palette;
+mod remote;
 mod settings;
 mod sidebar;
 mod view;
@@ -64,6 +65,8 @@ enum Msg {
     Attention(Result<AgentStates, String>),
     /// The daemon's settings, fetched at start.
     Config(Config),
+    /// --remote: the SSH tunnel is up (None) or why it is not.
+    Tunnel(Option<String>),
 }
 
 /// The sidebar's data: workspaces, tasks, and each task's changes (by root).
@@ -87,6 +90,9 @@ struct Ui {
     me: RefCell<std::rc::Weak<Ui>>,
     open: RefCell<HashMap<u32, Rc<WorkspaceView>>>,
     home: String,
+    /// --remote: the host. Its paths are not this machine's (T15).
+    remote: Option<String>,
+    tunnel_error: RefCell<Option<String>>,
     tx: async_channel::Sender<Msg>,
     /// "N need you" in the header; jumps like Ctrl+Shift+U.
     attention: gtk::Button,
@@ -103,13 +109,17 @@ impl Ui {
     }
 
     fn refresh(&self) {
-        self.spawn(|c| {
+        // A remote daemon's task paths are on its machine, not this one:
+        // no local git on them (THREAT-MODEL.md T15).
+        let local = self.remote.is_none();
+        self.spawn(move |c| {
             Msg::Workspaces(
                 c.workspaces()
                     .map(|w| {
                         let tasks = c.tasks().unwrap_or_default();
                         let changes = tasks
                             .iter()
+                            .filter(|_| local)
                             .filter_map(|t| {
                                 diff::task_totals(&t.root, &t.base).map(|d| (t.root.clone(), d))
                             })
@@ -132,10 +142,21 @@ impl Ui {
         let (wss, tasks, changes) = match result {
             Ok(r) => r,
             Err(e) => {
-                self.offline.set_description(Some(&format!(
-                    "{}\n\nStart it with <tt>lmux daemon</tt>; this window reconnects by itself.",
-                    glib::markup_escape_text(&e)
-                )));
+                let text = match (&self.remote, self.tunnel_error.borrow().as_ref()) {
+                    (Some(_), Some(t)) => format!(
+                        "{}\n\nThe agents keep running there; this window reconnects by itself.",
+                        glib::markup_escape_text(t)
+                    ),
+                    (Some(_), None) => format!(
+                        "{}\n\nThe agents keep running there; this window reconnects by itself.",
+                        glib::markup_escape_text(&e)
+                    ),
+                    (None, _) => format!(
+                        "{}\n\nStart it with <tt>lmux daemon</tt>; this window reconnects by itself.",
+                        glib::markup_escape_text(&e)
+                    ),
+                };
+                self.offline.set_description(Some(&text));
                 self.stack.set_visible_child_name("offline");
                 // Terminals of a daemon that went away are dead: start over.
                 for (_, v) in self.open.borrow_mut().drain() {
@@ -366,6 +387,18 @@ impl Ui {
     /// against its base branch; any other workspace, against HEAD in its cwd.
     fn show_changes(&self) {
         let Some(id) = self.selected_id() else { return };
+        if let Some(host) = &self.remote {
+            // Its paths are on that machine: no local git on them (T15).
+            let d = adw::AlertDialog::new(
+                Some("Changes are not available here yet"),
+                Some(&format!(
+                    "This workspace is on {host}. Run lmux task diff there, for example in one of its panes."
+                )),
+            );
+            d.add_response("ok", "OK");
+            d.present(Some(&self.stack));
+            return;
+        }
         let ws = self.workspaces.borrow().iter().find(|w| w.id == id).cloned();
         let Some(ws) = ws else { return };
         let task = self.tasks.borrow().iter().find(|t| t.workspace_id == id).cloned();
@@ -435,16 +468,26 @@ impl Ui {
 
 /// Follow the daemon's events; on any change the GUI draws, ask for a
 /// refresh. Reconnects with backoff when the daemon goes away.
-fn watch_events(client: Client, tx: async_channel::Sender<Msg>) {
+fn watch_events(
+    client: Client,
+    tx: async_channel::Sender<Msg>,
+    remote: Option<std::sync::Arc<remote::Remote>>,
+) {
     const PREFIXES: [&str; 6] =
         ["workspace.", "pane.", "surface.", "agent.", "task.", "notification."];
     std::thread::spawn(move || {
-        // Started from a launcher with no daemon running: start one.
-        if autostart::ensure(&client, Duration::from_secs(3)) {
+        // Started from a launcher with no daemon running: start one. A
+        // remote one is started over SSH by the tunnel's probe instead.
+        if remote.is_none() && autostart::ensure(&client, Duration::from_secs(3)) {
             let _ = tx.send_blocking(Msg::Changed);
         }
         let mut backoff = Duration::from_millis(500);
         loop {
+            // --remote: (re)start the tunnel first; a lost network ends it.
+            if let Some(r) = &remote {
+                let up = r.ensure();
+                let _ = tx.send_blocking(Msg::Tunnel(up.err()));
+            }
             if let Ok(events) = client.events(EventFilter::default()) {
                 backoff = Duration::from_millis(500);
                 let _ = tx.send_blocking(Msg::Changed);
@@ -541,7 +584,12 @@ fn move_focus(ui: &Ui, dir: Dir) {
     }
 }
 
-fn build(app: &adw::Application, client: Client, started: std::time::Instant) {
+fn build(
+    app: &adw::Application,
+    client: Client,
+    started: std::time::Instant,
+    remote: Option<std::sync::Arc<remote::Remote>>,
+) {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
     gtk::style_context_add_provider_for_display(
@@ -600,7 +648,10 @@ fn build(app: &adw::Application, client: Client, started: std::time::Instant) {
 
     let offline = adw::StatusPage::builder()
         .icon_name("network-offline-symbolic")
-        .title("The lmux daemon is not running")
+        .title(match &remote {
+            Some(r) => format!("Cannot reach lmux on {}", r.host()),
+            None => "The lmux daemon is not running".into(),
+        })
         .build();
     let stack = gtk::Stack::new();
     stack.add_named(&split, Some("main"));
@@ -631,6 +682,8 @@ fn build(app: &adw::Application, client: Client, started: std::time::Instant) {
         timed: Cell::new(!std::env::var("LMUX_GTK_TIMING").is_ok_and(|v| v == "1")),
         open: RefCell::new(HashMap::new()),
         home: std::env::var("HOME").unwrap_or_default(),
+        remote: remote.as_ref().map(|r| r.host().to_string()),
+        tunnel_error: RefCell::new(None),
         tx: tx.clone(),
         attention,
         pending_reveal: Cell::new(None),
@@ -654,6 +707,7 @@ fn build(app: &adw::Application, client: Client, started: std::time::Instant) {
                     Msg::Layout(id, r) => ui.apply_layout(id, r),
                     Msg::Attention(r) => ui.show_attention(r),
                     Msg::Config(c) => ui.apply_config(c),
+                    Msg::Tunnel(e) => *ui.tunnel_error.borrow_mut() = e,
                     Msg::Changed => {
                         // Coalesce a burst of events into one refresh.
                         let mut other = Vec::new();
@@ -669,6 +723,7 @@ fn build(app: &adw::Application, client: Client, started: std::time::Instant) {
                                 Msg::Layout(id, r) => ui.apply_layout(id, r),
                                 Msg::Attention(r) => ui.show_attention(r),
                                 Msg::Config(c) => ui.apply_config(c),
+                                Msg::Tunnel(e) => *ui.tunnel_error.borrow_mut() = e,
                                 Msg::Changed => {}
                             }
                         }
@@ -677,7 +732,10 @@ fn build(app: &adw::Application, client: Client, started: std::time::Instant) {
             }
         });
     }
-    watch_events(client, tx);
+    if let Some(r) = &remote {
+        window.set_title(Some(&format!("lmux — {}", r.host())));
+    }
+    watch_events(client, tx, remote);
     // Settings first, so the first terminals get the configured font.
     ui.spawn(|c| Msg::Config(c.config().unwrap_or_default()));
     ui.refresh();
@@ -688,8 +746,24 @@ fn main() -> glib::ExitCode {
     let started = std::time::Instant::now();
     let mut args = std::env::args().skip(1);
     let mut client = Client::default();
+    let mut remote = None;
+    let mut stream = false;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--remote" => match args.next() {
+                Some(h) if !h.is_empty() && !h.starts_with('-') => {
+                    let r = std::sync::Arc::new(remote::Remote::new(&h));
+                    client = Client::new(r.local_socket());
+                    remote = Some(r);
+                }
+                _ => {
+                    eprintln!("lmux-gtk: --remote needs a host ([user@]host)");
+                    return glib::ExitCode::FAILURE;
+                }
+            },
+            // Attach panes as a byte stream even locally (what --remote
+            // does; used to test it without SSH).
+            "--stream-attach" => stream = true,
             "--socket" => match args.next() {
                 Some(p) => client = Client::new(p),
                 None => {
@@ -698,7 +772,7 @@ fn main() -> glib::ExitCode {
                 }
             },
             "-h" | "--help" => {
-                println!("Usage: lmux-gtk [--socket PATH]");
+                println!("Usage: lmux-gtk [--socket PATH | --remote [USER@]HOST]");
                 return glib::ExitCode::SUCCESS;
             }
             other => {
@@ -711,6 +785,7 @@ fn main() -> glib::ExitCode {
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    app.connect_activate(move |app| build(app, client.clone(), started));
+    let client = client.stream_attach(stream || remote.is_some());
+    app.connect_activate(move |app| build(app, client.clone(), started, remote.clone()));
     app.run_with_args::<&str>(&[])
 }

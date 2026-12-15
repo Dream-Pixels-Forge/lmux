@@ -18,7 +18,10 @@ with xdotool, and every result checked in the daemon's own state:
   * a task's card shows its +/- line counts, and Ctrl+Shift+G shows its diff
     (checked by colour: the dialog draws added lines green);
   * with no daemon running, the GUI starts one (as the GTK3 GUI does);
-  * startup with 10 panes stays under the 300 ms budget (release build).
+  * startup with 10 panes stays under the 300 ms budget (release build);
+  * through a link that cannot pass fds (what an SSH tunnel is), panes are
+    attached as a stream; losing the link and getting it back loses no
+    agent (Phase 5 acceptance, THREAT-MODEL.md T16).
 
 Skipped when lmux-gtk, build/lmux, Xvfb or xdotool is missing.
 
@@ -441,6 +444,105 @@ class TestRustGui(unittest.TestCase):
         print(f"\n    lmux-gtk startup with 10 panes: {best} ms", file=sys.stderr)
         budget = int(os.environ.get("LMUX_GTK_STARTUP_BUDGET_MS", "300"))
         self.assertLess(best, budget)
+
+    def start_gui_through(self, link):
+        self.spawn([str(GUI), "--socket", link.path, "--stream-attach"])
+        self.wait(lambda: subprocess.run(["xdotool", "search", "--name", "lmux"], env=self.env,
+                                         capture_output=True).returncode == 0, "the window")
+        time.sleep(3.0)
+
+    def test_losing_the_link_loses_no_agent(self):
+        link = Link(self.tmp / "link.sock", self.sock)
+        link.start()
+        self.addCleanup(link.cut)
+        self.start_gui_through(link)
+        pane = self.pane_ids()[0]
+        # Typing goes through the stream attach (no fd crossed the link).
+        self.type("sleep 600 & echo AGENT_PID=$!")
+        self.assertTrue(self.screen_has(pane, "AGENT_PID="), self.screen(pane))
+        pid = int(re.search(r"AGENT_PID=(\d+)", self.screen(pane)).group(1))
+
+        link.cut()          # the network is lost mid-session
+        time.sleep(3.0)
+        self.save_shot("link-cut")
+        link.start()        # and comes back
+
+        # The window reattaches by itself; the agent never noticed.
+        deadline = time.time() + 20
+        while time.time() < deadline and not self.screen_has(pane, "BACK-42", 0.5):
+            self.type("echo BACK-$((40+2))")
+            time.sleep(1.5)
+        self.assertTrue(self.screen_has(pane, "BACK-42"), self.screen(pane))
+        os.kill(pid, 0)     # still running: raises if the agent was lost
+        self.assertEqual(self.pane_ids(), [pane])
+
+
+class Link:
+    """A byte forwarder between two Unix sockets, like `ssh -L`: no fd
+    passing, and cutting it drops every connection at once."""
+
+    def __init__(self, path, target):
+        self.path, self.target = str(path), str(target)
+        self.conns, self.listener = [], None
+
+    def start(self):
+        import socket as s
+        import threading
+        Path(self.path).unlink(missing_ok=True)
+        self.listener = s.socket(s.AF_UNIX)
+        self.listener.bind(self.path)
+        self.listener.listen(64)
+        threading.Thread(target=self._accept, args=(self.listener,), daemon=True).start()
+
+    def _accept(self, listener):
+        import socket as s
+        import threading
+        while True:
+            try:
+                a, _ = listener.accept()
+            except OSError:
+                return
+            b = s.socket(s.AF_UNIX)
+            try:
+                b.connect(self.target)
+            except OSError:
+                a.close()
+                continue
+            self.conns += [a, b]
+            for x, y in ((a, b), (b, a)):
+                threading.Thread(target=self._pipe, args=(x, y), daemon=True).start()
+
+    @staticmethod
+    def _pipe(x, y):
+        import socket as s
+        try:
+            while True:
+                d = x.recv(65536)
+                if not d:
+                    break
+                y.sendall(d)
+        except OSError:
+            pass
+        for z in (x, y):
+            try:
+                z.shutdown(s.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def cut(self):
+        """The network goes away: the listener and every connection."""
+        import socket as s
+        if self.listener:
+            self.listener.close()
+            self.listener = None
+        for c in self.conns:
+            try:
+                c.shutdown(s.SHUT_RDWR)
+            except OSError:
+                pass
+            c.close()
+        self.conns = []
+        Path(self.path).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -130,6 +130,16 @@ python3 gui/main.py
 ```
 
 Installed, `lmux-gui` starts the new GUI and `lmux-gui --gtk3` the GTK3 one.
+
+To work with the agents on another machine, run the GUI here against the
+daemon there, over SSH (key or agent login; `lmux` installed there):
+
+```bash
+lmux-gtk --remote user@host
+```
+
+lmux opens no network port for this: SSH carries it. If the connection
+drops, the agents keep running on that machine and the window reconnects.
 The Flatpak ships the new GUI; the .deb and AppImage still ship the GTK3 GUI.
 
 ### Install (Debian/Ubuntu)

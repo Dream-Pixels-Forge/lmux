@@ -26,6 +26,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod stream;
 mod types;
 pub use types::*;
 
@@ -82,6 +83,9 @@ pub fn default_socket_path() -> PathBuf {
 pub struct Client {
     path: PathBuf,
     timeout: Duration,
+    /// Attach panes over the connection instead of by fd passing: needed
+    /// when the socket is forwarded (SSH), where an fd cannot travel.
+    stream_attach: bool,
 }
 
 impl Default for Client {
@@ -92,7 +96,14 @@ impl Default for Client {
 
 impl Client {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Client { path: path.into(), timeout: Duration::from_secs(10) }
+        Client { path: path.into(), timeout: Duration::from_secs(10), stream_attach: false }
+    }
+
+    /// Attach panes as a byte stream (`pane.attach` mode "stream") rather
+    /// than by fd passing. `attach_pane` still returns a pty master.
+    pub fn stream_attach(mut self, on: bool) -> Self {
+        self.stream_attach = on;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -260,6 +271,9 @@ impl Client {
     /// Attach to a pane's terminal: the reply's `result` and the view pty
     /// master, which the caller owns (hand it to `vte::Pty::foreign_sync`).
     pub fn attach_pane(&self, pane_id: u32) -> Result<(Value, OwnedFd)> {
+        if self.stream_attach {
+            return self.attach_pane_stream(pane_id);
+        }
         let s = self.connect()?;
         let mut w = &s;
         write_request(&mut w, "pane.attach", args! {"pane_id" => pane_id})?;
@@ -276,6 +290,18 @@ impl Client {
             Some(fd) => Ok((result, fd)),
             None => Err(Error::Protocol("pane.attach: no pty was passed".into())),
         }
+    }
+
+    /// Stream attach: the pane's terminal over this connection, behind a
+    /// local pty whose master is returned (see stream.rs).
+    pub fn attach_pane_stream(&self, pane_id: u32) -> Result<(Value, OwnedFd)> {
+        let mut s = self.connect()?;
+        write_request(&mut s, "pane.attach", args! {"pane_id" => pane_id, "mode" => "stream"})?;
+        let result = parse_reply(&stream::read_reply_line(&mut s)?)?;
+        if result.get("transport").and_then(Value::as_str) != Some("stream") {
+            return Err(Error::Protocol("pane.attach: this daemon has no stream mode".into()));
+        }
+        Ok((result, stream::relay(s)?))
     }
 
     /// Subscribe to the event stream. Blocks reading, so run it on its own
