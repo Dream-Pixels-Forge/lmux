@@ -858,6 +858,12 @@ int cmd_last_window(lmux_cmd_ctx *c);
 int cmd_ping(lmux_cmd_ctx *c);
 int cmd_hello(lmux_cmd_ctx *c);
 int cmd_agent_report(lmux_cmd_ctx *c);
+int cmd_approval_answer(lmux_cmd_ctx *c);
+int cmd_approval_away(lmux_cmd_ctx *c);
+int cmd_approval_cancel(lmux_cmd_ctx *c);
+int cmd_approval_get(lmux_cmd_ctx *c);
+int cmd_approval_list(lmux_cmd_ctx *c);
+int cmd_approval_request(lmux_cmd_ctx *c);
 int cmd_agent_states(lmux_cmd_ctx *c);
 bool pane_set_agent_state(lmux_app *app, lmux_pane *p, lmux_agent_state s,
                           const char *agent, const char *reason, const char *session);
@@ -872,6 +878,8 @@ lmux_pane *workspace_agent_headline(lmux_workspace *ws, int *counts);
 bool git_head_branch(const char *dir, char *out, size_t cap);
 void workspace_track_cwd(lmux_app *app, lmux_workspace *ws);
 bool pid_has_execed(pid_t pid);
+/* The pid of the socket client the calling thread serves, 0 if unknown. */
+extern __thread pid_t lmux_tl_peer_pid;
 void app_scan_ports(lmux_app *app);
 lmux_workspace *lmux_workspace_create_at(lmux_app *a, const char *title,
                                          const char *cwd, const char *command);

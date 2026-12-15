@@ -346,3 +346,355 @@ void pane_agent_tick(lmux_app *app, lmux_pane *p) {
     snprintf(why, sizeof why, "%s", reason);
     pane_set_agent_state(app, p, s, p->agent_fg, why, NULL);
 }
+
+/* ------------------------------------------------------------------ *
+ * Approvals (Phase 5.3a, THREAT-MODEL T10/T11)
+ *
+ * While the user is away, an agent's permission prompt can be answered
+ * from elsewhere (the phone page in 5.3b, or `lmux approvals` here). The
+ * hook (`lmux agent report blocked --decide`) registers the prompt with
+ * approval.request and polls approval.get; an answer goes back to the agent
+ * only as the hook's structured decision, never as keystrokes.
+ *
+ * - Nothing is registered unless away is on: otherwise the hook returns at
+ *   once with no decision and the agent shows its own dialog.
+ * - Each prompt has a fresh id and a hash over its id, pane, agent, tool and
+ *   summary. An answer must carry both, so it applies only to the prompt the
+ *   answering screen showed (T11). The hash binds; it is not a secret.
+ * - Turning away off withdraws every pending prompt: the hooks return with
+ *   no decision and the desktop dialog takes over.
+ * - A client running inside the prompt's own pane cannot answer it (checked
+ *   by process ancestry: defence in depth, not a boundary, since a process
+ *   can leave the tree).
+ * ------------------------------------------------------------------ */
+
+#define APPROVAL_MAX 32
+#define APPROVAL_TTL_MS (15L * 60 * 1000)   /* above any hook timeout */
+
+typedef enum { APPR_FREE = 0, APPR_PENDING, APPR_ALLOW, APPR_DENY, APPR_WITHDRAWN } appr_state;
+
+typedef struct {
+    appr_state state;
+    unsigned   id;
+    lmux_id    pane_id;
+    long       created_ms;
+    char       agent[32];
+    char       tool[64];
+    char       summary[512];
+    char       hash[17];
+    char       message[256];   /* deny reason passed to the agent */
+} approval;
+
+static pthread_mutex_t g_appr_lock = PTHREAD_MUTEX_INITIALIZER;
+static approval g_appr[APPROVAL_MAX];
+static unsigned g_appr_next = 1;
+static bool g_away = false;
+
+static const char *appr_state_name(appr_state s) {
+    switch (s) {
+    case APPR_PENDING:   return "pending";
+    case APPR_ALLOW:     return "allow";
+    case APPR_DENY:      return "deny";
+    case APPR_WITHDRAWN: return "withdrawn";
+    default:             return "none";
+    }
+}
+
+static void fnv_mix(uint64_t *h, const char *s) {
+    for (; *s; s++) { *h ^= (unsigned char)*s; *h *= 1099511628211ULL; }
+    *h ^= 0x1f; *h *= 1099511628211ULL;   /* field separator */
+}
+
+static void approval_hash(approval *a) {
+    uint64_t h = 14695981039346656037ULL;
+    char num[64];
+    snprintf(num, sizeof num, "%u|%u|%ld", a->id, (unsigned)a->pane_id, a->created_ms);
+    fnv_mix(&h, num);
+    fnv_mix(&h, a->agent);
+    fnv_mix(&h, a->tool);
+    fnv_mix(&h, a->summary);
+    snprintf(a->hash, sizeof a->hash, "%016llx", (unsigned long long)h);
+}
+
+/* Drop prompts whose hook can no longer be waiting. Caller holds the lock. */
+static void approvals_expire(long now) {
+    for (int i = 0; i < APPROVAL_MAX; i++)
+        if (g_appr[i].state != APPR_FREE && now - g_appr[i].created_ms > APPROVAL_TTL_MS)
+            g_appr[i].state = APPR_FREE;
+}
+
+static approval *approval_find(unsigned id) {
+    for (int i = 0; i < APPROVAL_MAX; i++)
+        if (g_appr[i].state != APPR_FREE && g_appr[i].id == id) return &g_appr[i];
+    return NULL;
+}
+
+/* Is `pid` the pane's process or one of its descendants? */
+static bool pid_in_pane_tree(pid_t pid, pid_t root) {
+    if (pid <= 0 || root <= 0) return false;
+    for (int depth = 0; depth < 64 && pid > 1; depth++) {
+        if (pid == root) return true;
+        char path[64], buf[512];
+        snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+        FILE *f = fopen(path, "r");
+        if (!f) return false;
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        const char *rp = strrchr(buf, ')');   /* comm may hold spaces or ')' */
+        int ppid = 0;
+        char st;
+        if (!rp || sscanf(rp + 1, " %c %d", &st, &ppid) != 2) return false;
+        pid = (pid_t)ppid;
+    }
+    return false;
+}
+
+static unsigned arg_uint(const char *args_json, const char *key) {
+    char s[32] = {0};
+    int v = 0;
+    if (json_extract_string(args_json, key, s, sizeof s)) return (unsigned)strtoul(s, NULL, 10);
+    if (lmux_json_extract_int(args_json, key, &v) && v > 0) return (unsigned)v;
+    return 0;
+}
+
+/* --- approval.away --- {on?}: set or read the away switch. */
+int cmd_approval_away(lmux_cmd_ctx *c) {
+    CMD_BEGIN
+    {
+        char on_s[16] = {0};
+        bool on_b = false, set = false, on = false;
+        if (lmux_json_extract_bool(args_json, "on", &on_b)) { set = true; on = on_b; }
+        else if (json_extract_string(args_json, "on", on_s, sizeof on_s)) {
+            if (!strcmp(on_s, "on") || !strcmp(on_s, "true") || !strcmp(on_s, "1")) { set = true; on = true; }
+            else if (!strcmp(on_s, "off") || !strcmp(on_s, "false") || !strcmp(on_s, "0")) { set = true; on = false; }
+            else {
+                RESULT_SETF("{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":\"on must be on or off\"}}");
+                goto done;
+            }
+        }
+        int withdrawn = 0;
+        pthread_mutex_lock(&g_appr_lock);
+        bool prev = g_away;
+        if (set) {
+            g_away = on;
+            if (!on)
+                for (int i = 0; i < APPROVAL_MAX; i++)
+                    if (g_appr[i].state == APPR_PENDING) { g_appr[i].state = APPR_WITHDRAWN; withdrawn++; }
+        }
+        bool now_away = g_away;
+        pthread_mutex_unlock(&g_appr_lock);
+        if (set && prev != now_away)
+            lmux_event_push(app, "approval.away", "agent", "\"away\":%s,\"withdrawn\":%d",
+                            now_away ? "true" : "false", withdrawn);
+        RESULT_SETF("{\"ok\":true,\"result\":{\"away\":%s,\"withdrawn\":%d}}",
+                    now_away ? "true" : "false", withdrawn);
+        goto done;
+    }
+    CMD_SAVE;
+    return CMD_FALLTHROUGH;
+done:
+    CMD_SAVE;
+    return CMD_DONE;
+}
+
+/* --- approval.request --- {pane_id, agent, tool, summary}: from the hook.
+ * Registers the prompt only while away is on. */
+int cmd_approval_request(lmux_cmd_ctx *c) {
+    CMD_BEGIN
+    {
+        approval a;
+        memset(&a, 0, sizeof a);
+        json_extract_string(args_json, "agent", a.agent, sizeof a.agent);
+        json_extract_string(args_json, "tool", a.tool, sizeof a.tool);
+        json_extract_string(args_json, "summary", a.summary, sizeof a.summary);
+        bool given = false;
+        lmux_pane *p = arg_pane(app, args_json, &given);
+        if (!given || !p) {
+            RESULT_SETF(PANE_NOT_FOUND_JSON);
+            goto done;
+        }
+        a.pane_id = p->id;
+        long now = now_wall_ms();
+        pthread_mutex_lock(&g_appr_lock);
+        approvals_expire(now);
+        approval *slot = NULL;
+        if (g_away)
+            for (int i = 0; i < APPROVAL_MAX && !slot; i++)
+                if (g_appr[i].state == APPR_FREE) slot = &g_appr[i];
+        if (slot) {
+            a.state = APPR_PENDING;
+            a.id = g_appr_next++;
+            if (!g_appr_next) g_appr_next = 1;
+            a.created_ms = now;
+            approval_hash(&a);
+            *slot = a;
+        }
+        bool away = g_away;
+        pthread_mutex_unlock(&g_appr_lock);
+        if (!slot) {
+            RESULT_SETF("{\"ok\":true,\"result\":{\"pending\":false,\"away\":%s}}", away ? "true" : "false");
+            goto done;
+        }
+        lmux_event_push(app, "approval.requested", "agent",
+            "\"id\":%u,\"pane_id\":%u,\"agent\":\"%s\",\"tool\":\"%s\",\"summary\":\"%s\","
+            "\"prompt_hash\":\"%s\",\"since_ms\":%ld",
+            a.id, (unsigned)a.pane_id, lmux_json_esc(a.agent), lmux_json_esc(a.tool),
+            lmux_json_esc(a.summary), a.hash, a.created_ms);
+        RESULT_SETF("{\"ok\":true,\"result\":{\"pending\":true,\"id\":%u,\"prompt_hash\":\"%s\"}}",
+                    a.id, a.hash);
+        goto done;
+    }
+    CMD_SAVE;
+    return CMD_FALLTHROUGH;
+done:
+    CMD_SAVE;
+    return CMD_DONE;
+}
+
+/* --- approval.get --- {id}: the hook polls its prompt. A final state is
+ * returned once and the prompt is then forgotten. */
+int cmd_approval_get(lmux_cmd_ctx *c) {
+    CMD_BEGIN
+    {
+        unsigned id = arg_uint(args_json, "id");
+        char msg[256] = {0};
+        pthread_mutex_lock(&g_appr_lock);
+        approvals_expire(now_wall_ms());
+        approval *a = approval_find(id);
+        appr_state st = a ? a->state : APPR_FREE;
+        if (a && st != APPR_PENDING) {
+            snprintf(msg, sizeof msg, "%s", a->message);
+            a->state = APPR_FREE;
+        }
+        pthread_mutex_unlock(&g_appr_lock);
+        if (st == APPR_FREE) {
+            RESULT_SETF("{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"no such approval\"}}");
+            goto done;
+        }
+        RESULT_SETF("{\"ok\":true,\"result\":{\"id\":%u,\"state\":\"%s\",\"message\":\"%s\"}}",
+                    id, appr_state_name(st), lmux_json_esc(msg));
+        goto done;
+    }
+    CMD_SAVE;
+    return CMD_FALLTHROUGH;
+done:
+    CMD_SAVE;
+    return CMD_DONE;
+}
+
+/* --- approval.cancel --- {id}: the hook gave up (timeout or interrupt). */
+int cmd_approval_cancel(lmux_cmd_ctx *c) {
+    CMD_BEGIN
+    {
+        unsigned id = arg_uint(args_json, "id");
+        pthread_mutex_lock(&g_appr_lock);
+        approval *a = approval_find(id);
+        bool found = a != NULL;
+        if (a) a->state = APPR_FREE;
+        pthread_mutex_unlock(&g_appr_lock);
+        if (found)
+            lmux_event_push(app, "approval.resolved", "agent", "\"id\":%u,\"state\":\"cancelled\"", id);
+        RESULT_SETF("{\"ok\":true,\"result\":{\"id\":%u,\"cancelled\":%s}}", id, found ? "true" : "false");
+        goto done;
+    }
+    CMD_SAVE;
+    return CMD_FALLTHROUGH;
+done:
+    CMD_SAVE;
+    return CMD_DONE;
+}
+
+/* --- approval.list --- pending prompts, oldest first, and the away switch. */
+int cmd_approval_list(lmux_cmd_ctx *c) {
+    CMD_BEGIN
+    {
+        approval snap[APPROVAL_MAX];
+        int n = 0;
+        pthread_mutex_lock(&g_appr_lock);
+        approvals_expire(now_wall_ms());
+        for (int i = 0; i < APPROVAL_MAX; i++)
+            if (g_appr[i].state == APPR_PENDING) snap[n++] = g_appr[i];
+        bool away = g_away;
+        pthread_mutex_unlock(&g_appr_lock);
+        for (int i = 1; i < n; i++)   /* insertion sort by id: oldest first */
+            for (int j = i; j > 0 && snap[j - 1].id > snap[j].id; j--) {
+                approval t = snap[j]; snap[j] = snap[j - 1]; snap[j - 1] = t;
+            }
+        RESULT_SETF("{\"ok\":true,\"result\":{\"away\":%s,\"approvals\":[", away ? "true" : "false");
+        for (int i = 0; i < n; i++)
+            RESULT_APPENDF("%s{\"id\":%u,\"pane_id\":%u,\"agent\":\"%s\",\"tool\":\"%s\","
+                           "\"summary\":\"%s\",\"prompt_hash\":\"%s\",\"since_ms\":%ld}",
+                           i ? "," : "", snap[i].id, (unsigned)snap[i].pane_id,
+                           lmux_json_esc(snap[i].agent), lmux_json_esc(snap[i].tool),
+                           lmux_json_esc(snap[i].summary), snap[i].hash, snap[i].created_ms);
+        RESULT_APPENDF("]}}");
+        goto done;
+    }
+    CMD_SAVE;
+    return CMD_FALLTHROUGH;
+done:
+    CMD_SAVE;
+    return CMD_DONE;
+}
+
+/* --- approval.answer --- {id, prompt_hash, answer: allow|deny, message?} */
+int cmd_approval_answer(lmux_cmd_ctx *c) {
+    CMD_BEGIN
+    {
+        unsigned id = arg_uint(args_json, "id");
+        char hash[32] = {0}, answer[16] = {0}, message[256] = {0};
+        json_extract_string(args_json, "prompt_hash", hash, sizeof hash);
+        json_extract_string(args_json, "answer", answer, sizeof answer);
+        json_extract_string(args_json, "message", message, sizeof message);
+        appr_state want = !strcmp(answer, "allow") ? APPR_ALLOW
+                        : !strcmp(answer, "deny")  ? APPR_DENY : APPR_FREE;
+        if (!id || !hash[0] || want == APPR_FREE) {
+            RESULT_SETF("{\"ok\":false,\"error\":{\"code\":\"invalid_params\",\"message\":"
+                        "\"approval.answer needs id, prompt_hash and answer (allow or deny)\"}}");
+            goto done;
+        }
+        pthread_mutex_lock(&g_appr_lock);
+        approvals_expire(now_wall_ms());
+        approval *a = approval_find(id);
+        const char *err = NULL, *code = NULL;
+        lmux_id pane_id = 0;
+        if (!a)                                { code = "not_found"; err = "no such approval (answered, withdrawn or expired)"; }
+        else if (a->state != APPR_PENDING)     { code = "conflict";  err = "this prompt was already answered"; }
+        else if (strcmp(a->hash, hash) != 0)   { code = "stale";     err = "prompt_hash does not match this prompt"; }
+        else pane_id = a->pane_id;
+        pthread_mutex_unlock(&g_appr_lock);
+        if (!err) {
+            /* Ancestry is read without the lock: /proc reads can block. */
+            lmux_pane *p = app_find_pane(app, pane_id);
+            if (p && pid_in_pane_tree(lmux_tl_peer_pid, p->child_pid)) {
+                code = "forbidden";
+                err = "a process in the prompt's own pane cannot answer it";
+            }
+        }
+        if (!err) {
+            pthread_mutex_lock(&g_appr_lock);
+            a = approval_find(id);
+            if (!a || a->state != APPR_PENDING || strcmp(a->hash, hash) != 0) {
+                code = "conflict"; err = "the prompt changed while answering";
+            } else {
+                a->state = want;
+                snprintf(a->message, sizeof a->message, "%s", message);
+            }
+            pthread_mutex_unlock(&g_appr_lock);
+        }
+        if (err) {
+            RESULT_SETF("{\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}", code, err);
+            goto done;
+        }
+        lmux_event_push(app, "approval.resolved", "agent", "\"id\":%u,\"pane_id\":%u,\"state\":\"%s\"",
+                        id, (unsigned)pane_id, appr_state_name(want));
+        RESULT_SETF("{\"ok\":true,\"result\":{\"id\":%u,\"state\":\"%s\"}}", id, appr_state_name(want));
+        goto done;
+    }
+    CMD_SAVE;
+    return CMD_FALLTHROUGH;
+done:
+    CMD_SAVE;
+    return CMD_DONE;
+}

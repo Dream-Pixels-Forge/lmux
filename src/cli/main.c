@@ -1964,6 +1964,203 @@ static int run_agent_wait(const char *socket_path, int argc, char **argv, bool r
     }
 }
 
+/* One request to the daemon; the response (malloc'd) or NULL. */
+static char *daemon_call(const char *socket_path, const char *req) {
+    int fd = connect_socket(socket_path);
+    if (fd < 0) return NULL;
+    char *response = send_request(fd, req);
+    close(fd);
+    return response;
+}
+
+static volatile sig_atomic_t decide_stop = 0;
+static void decide_on_signal(int sig) { (void)sig; decide_stop = 1; }
+
+/* lmux agent report <state> --agent claude --from-stdin --decide [--wait SECS]
+ *
+ * Claude Code's PermissionRequest hook. Reports the state like any hook,
+ * then, only while away is on, registers the prompt and waits for an answer
+ * from `lmux approvals` or the phone page. The answer is printed as the
+ * hook's decision JSON; with no answer (away off, withdrawn, timed out,
+ * unsupported agent, any error) it prints nothing, so the agent shows its own
+ * dialog. Always exits 0: a hook failure must never block the agent. */
+static int run_agent_decide(const char *socket_path, int argc, char **argv) {
+    const char *state = "blocked", *agent = "", *pane = getenv("LMUX_PANE_ID");
+    double wait_s = 590;   /* under Claude Code's 600 s hook timeout */
+    bool state_given = false;
+    for (int i = 1; i < argc; i++) {
+        bool v = i + 1 < argc;
+        if (strcmp(argv[i], "--agent") == 0 && v) agent = argv[++i];
+        else if (strcmp(argv[i], "--pane") == 0 && v) pane = argv[++i];
+        else if (strcmp(argv[i], "--state") == 0 && v) { state = argv[++i]; state_given = true; }
+        else if (strcmp(argv[i], "--wait") == 0 && v) wait_s = atof(argv[++i]);
+        else if (argv[i][0] != '-' && !state_given) { state = argv[i]; state_given = true; }
+    }
+    if (!pane || !*pane) return 0;
+
+    static char payload[65536];
+    size_t n = 0;
+    ssize_t r;
+    while (n < sizeof payload - 1 &&
+           (r = read(STDIN_FILENO, payload + n, sizeof payload - 1 - n)) > 0)
+        n += (size_t)r;
+    payload[n] = 0;
+
+    char tool[64] = "", session[96] = "", summary[400] = "";
+    lmux_json_extract_top_string(payload, "tool_name", tool, sizeof tool);
+    lmux_json_extract_top_string(payload, "session_id", session, sizeof session);
+    static const char *const summary_keys[] = {
+        "command", "file_path", "url", "pattern", "path", "prompt", "description",
+    };
+    for (size_t k = 0; k < sizeof summary_keys / sizeof summary_keys[0] && !summary[0]; k++)
+        lmux_json_extract_string(payload, summary_keys[k], summary, sizeof summary);
+
+    char e_agent[96], e_pane[64], e_tool[200], e_sess[300], e_sum[1300], e_state[64];
+    json_escape(agent, e_agent, sizeof e_agent);
+    json_escape(pane, e_pane, sizeof e_pane);
+    json_escape(tool, e_tool, sizeof e_tool);
+    json_escape(session, e_sess, sizeof e_sess);
+    json_escape(summary, e_sum, sizeof e_sum);
+    json_escape(state, e_state, sizeof e_state);
+
+    char req[2048];
+    snprintf(req, sizeof req,
+             "{\"cmd\":\"agent.report\",\"args\":{\"state\":\"%s\",\"agent\":\"%s\",\"reason\":\"%s\","
+             "\"session_id\":\"%s\",\"pane_id\":\"%s\"}}", e_state, e_agent, e_tool, e_sess, e_pane);
+    free(daemon_call(socket_path, req));
+
+    /* Only Claude Code's decision format is verified (hooks reference); the
+     * other agents keep answering on the desktop. */
+    if (strcmp(agent, "claude") != 0) return 0;
+
+    snprintf(req, sizeof req,
+             "{\"cmd\":\"approval.request\",\"args\":{\"pane_id\":\"%s\",\"agent\":\"%s\","
+             "\"tool\":\"%s\",\"summary\":\"%s\"}}", e_pane, e_agent, e_tool, e_sum);
+    char *resp = daemon_call(socket_path, req);
+    int id = 0;
+    bool pending = false;
+    if (resp) {
+        lmux_json_extract_bool(resp, "pending", &pending);
+        lmux_json_extract_int(resp, "id", &id);
+        free(resp);
+    }
+    if (!pending || id <= 0) return 0;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = decide_on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    snprintf(req, sizeof req, "{\"cmd\":\"approval.get\",\"args\":{\"id\":\"%d\"}}", id);
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        resp = daemon_call(socket_path, req);
+        char st[32] = "", msg[256] = "";
+        bool ok = resp && strstr(resp, "\"ok\":true");
+        if (resp) {
+            lmux_json_extract_string(resp, "state", st, sizeof st);
+            lmux_json_extract_string(resp, "message", msg, sizeof msg);
+            free(resp);
+        }
+        if (!ok) return 0;   /* forgotten or daemon gone: the desktop decides */
+        if (strcmp(st, "allow") == 0) {
+            printf("{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\","
+                   "\"decision\":{\"behavior\":\"allow\"}}}\n");
+            return 0;
+        }
+        if (strcmp(st, "deny") == 0) {
+            char e_msg[800];
+            json_escape(msg[0] ? msg : "Denied from lmux approvals", e_msg, sizeof e_msg);
+            printf("{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\","
+                   "\"decision\":{\"behavior\":\"deny\",\"message\":\"%s\"}}}\n", e_msg);
+            return 0;
+        }
+        if (strcmp(st, "pending") != 0) return 0;   /* withdrawn */
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) / 1e9;
+        if (decide_stop || elapsed >= wait_s) break;
+        struct timespec ts = {0, 250 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    snprintf(req, sizeof req, "{\"cmd\":\"approval.cancel\",\"args\":{\"id\":\"%d\"}}", id);
+    free(daemon_call(socket_path, req));
+    return 0;
+}
+
+/* lmux away [on|off] */
+static int run_away(const char *socket_path, int argc, char **argv, bool raw_json) {
+    char req[128];
+    if (argc >= 2) {
+        if (strcmp(argv[1], "on") != 0 && strcmp(argv[1], "off") != 0) {
+            fprintf(stderr, "usage: lmux away [on|off]\n");
+            return 1;
+        }
+        snprintf(req, sizeof req, "{\"cmd\":\"approval.away\",\"args\":{\"on\":\"%s\"}}", argv[1]);
+    } else {
+        snprintf(req, sizeof req, "{\"cmd\":\"approval.away\",\"args\":{}}");
+    }
+    char *resp = daemon_call(socket_path, req);
+    if (!resp) {
+        fprintf(stderr, "lmux: is the daemon running? (socket: %s)\n", socket_path);
+        return 1;
+    }
+    int rc = exit_code_for_response(resp);
+    if (raw_json || rc != 0) {
+        print_response(resp, raw_json);
+    } else {
+        bool away = false;
+        int withdrawn = 0;
+        lmux_json_extract_bool(resp, "away", &away);
+        lmux_json_extract_int(resp, "withdrawn", &withdrawn);
+        printf("away: %s\n", away ? "on" : "off");
+        if (withdrawn) printf("%d waiting prompt%s sent back to the desktop\n", withdrawn, withdrawn == 1 ? "" : "s");
+    }
+    free(resp);
+    return rc;
+}
+
+/* lmux approvals                                   list waiting prompts
+ * lmux approvals allow|deny <id> <hash> [--message TEXT] */
+static int run_approvals(const char *socket_path, int argc, char **argv, bool raw_json) {
+    char req[2048];
+    if (argc >= 2 && (strcmp(argv[1], "allow") == 0 || strcmp(argv[1], "deny") == 0)) {
+        const char *id = NULL, *hash = NULL, *msg = "";
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--message") == 0 && i + 1 < argc) msg = argv[++i];
+            else if (!id) id = argv[i];
+            else if (!hash) hash = argv[i];
+        }
+        if (!id || !hash) {
+            fprintf(stderr, "usage: lmux approvals allow|deny <id> <prompt_hash> [--message TEXT]\n");
+            return 1;
+        }
+        char e_id[64], e_hash[96], e_msg[800];
+        json_escape(id, e_id, sizeof e_id);
+        json_escape(hash, e_hash, sizeof e_hash);
+        json_escape(msg, e_msg, sizeof e_msg);
+        snprintf(req, sizeof req,
+                 "{\"cmd\":\"approval.answer\",\"args\":{\"id\":\"%s\",\"prompt_hash\":\"%s\","
+                 "\"answer\":\"%s\",\"message\":\"%s\"}}", e_id, e_hash, argv[1], e_msg);
+    } else if (argc >= 2) {
+        fprintf(stderr, "usage: lmux approvals [allow|deny <id> <prompt_hash> [--message TEXT]]\n");
+        return 1;
+    } else {
+        snprintf(req, sizeof req, "{\"cmd\":\"approval.list\",\"args\":{}}");
+    }
+    char *resp = daemon_call(socket_path, req);
+    if (!resp) {
+        fprintf(stderr, "lmux: is the daemon running? (socket: %s)\n", socket_path);
+        return 1;
+    }
+    print_response(resp, raw_json);
+    int rc = exit_code_for_response(resp);
+    free(resp);
+    return rc;
+}
+
 static void print_usage(void) {
     printf("lmux v%s — Linux terminal for AI coding agents\n\n", LMUX_VERSION);
     printf("Usage:\n");
@@ -2297,6 +2494,21 @@ int main(int argc, char **argv) {
         free(json_request);
         return rc;
     }
+
+    /* agent.report --decide: the PermissionRequest hook (client-side wait). */
+    {
+        bool is_report = strcmp(command, "agent.report") == 0 || strcmp(command, "agent_report") == 0;
+        int off = 0;
+        if (strcmp(command, "agent") == 0 && argc >= 2 && strcmp(argv[1], "report") == 0) { is_report = true; off = 1; }
+        if (is_report)
+            for (int i = 1 + off; i < argc; i++)
+                if (strcmp(argv[i], "--decide") == 0)
+                    return run_agent_decide(socket_path, argc - off, argv + off);
+    }
+    if (strcmp(command, "away") == 0 || strcmp(command, "approval.away") == 0)
+        return run_away(socket_path, argc, argv, raw_json);
+    if (strcmp(command, "approvals") == 0)
+        return run_approvals(socket_path, argc, argv, raw_json);
 
     /* agent.wait is client-side: it polls agent.states. */
     if (strcmp(command, "agent.wait") == 0 || strcmp(command, "agent-wait") == 0 ||

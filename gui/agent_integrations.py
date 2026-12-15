@@ -89,6 +89,16 @@ def report_command(lmux: str, agent: str, state: str) -> str:
     return f'[ -z "$LMUX_PANE_ID" ] || {cmd} >/dev/null 2>&1 || true'
 
 
+def decide_command(lmux: str, agent: str, state: str) -> str:
+    """The PermissionRequest hook: reports like report_command, then, only
+    while `lmux away` is on, waits for an answer from `lmux approvals` or the
+    phone and prints it as the hook's decision. Its stdout is the decision, so
+    it is not discarded; with no answer it prints nothing and the agent shows
+    its own dialog."""
+    cmd = f"{shlex.quote(lmux)} agent report {state} --agent {agent} --from-stdin --decide"
+    return f'[ -z "$LMUX_PANE_ID" ] || {cmd} 2>/dev/null || true'
+
+
 def is_lmux_command(command: object, agent: str) -> bool:
     """True for a hook command this module wrote for `agent`."""
     return (isinstance(command, str) and " agent report " in command
@@ -108,8 +118,13 @@ class JsonHooksAgent:
     notification: dict[str, str] = field(default_factory=dict)
     timeout: int = 5              # in the agent's own unit
     note: str = ""
+    # Events whose hook waits for an approval answer, with their timeout.
+    decide: dict[str, int] = field(default_factory=dict)
 
-    def handler(self, lmux: str, state: str) -> dict:
+    def handler(self, lmux: str, state: str, event: str = "") -> dict:
+        if event in self.decide:
+            return {"type": "command", "command": decide_command(lmux, self.key, state),
+                    "timeout": self.decide[event]}
         return {"type": "command", "command": report_command(lmux, self.key, state),
                 "timeout": self.timeout}
 
@@ -117,7 +132,7 @@ class JsonHooksAgent:
         """The matcher groups lmux adds, by event."""
         out: dict[str, list] = {}
         for event, state in self.events.items():
-            out[event] = [{"hooks": [self.handler(lmux, state)]}]
+            out[event] = [{"hooks": [self.handler(lmux, state, event)]}]
         if self.notification:
             out["Notification"] = [{"matcher": m, "hooks": [self.handler(lmux, s)]}
                                    for m, s in self.notification.items()]
@@ -172,6 +187,9 @@ class JsonHooksAgent:
             for g in groups if isinstance(groups, list) else []:
                 for h in (g.get("hooks") or []) if isinstance(g, dict) else []:
                     if isinstance(h, dict) and is_lmux_command(h.get("command"), self.key):
+                        # A hook from before approvals existed is out of date.
+                        if event in self.decide and "--decide" not in h["command"]:
+                            continue
                         found.add(event)
         return found
 
@@ -311,7 +329,9 @@ AGENTS: "dict[str, JsonHooksAgent | PluginFileAgent]" = {
     "claude": JsonHooksAgent(
         key="claude", title="Claude Code", binary="claude",
         path=lambda: _home() / ".claude" / "settings.json",
-        events=CLAUDE_EVENTS, notification=CLAUDE_NOTIFICATION_MATCHERS),
+        events=CLAUDE_EVENTS, notification=CLAUDE_NOTIFICATION_MATCHERS,
+        # Waits up to 590 s for an answer while away is on (seconds).
+        decide={"PermissionRequest": 600}),
     "codex": JsonHooksAgent(
         key="codex", title="Codex", binary="codex",
         path=lambda: _codex_home() / "hooks.json",

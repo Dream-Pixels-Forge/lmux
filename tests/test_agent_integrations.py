@@ -54,6 +54,42 @@ class _Home(unittest.TestCase):
         return p
 
 
+class TestApprovalHook(_Home):
+    """Phase 5.3a: Claude Code's PermissionRequest hook can carry a decision."""
+
+    def test_claude_permission_hook_decides_and_keeps_stdout(self):
+        rc, out = self.run_main("install", "claude", "--yes")
+        self.assertEqual(rc, 0, out)
+        doc = json.loads(self.cfg("claude").read_text())
+        h = doc["hooks"]["PermissionRequest"][0]["hooks"][0]
+        self.assertIn("--decide", h["command"])
+        self.assertNotIn(" >/dev/null", h["command"])   # stdout is the decision
+        self.assertEqual(h["timeout"], 600)
+        other = doc["hooks"]["PreToolUse"][0]["hooks"][0]
+        self.assertNotIn("--decide", other["command"])
+        self.assertIn(">/dev/null", other["command"])
+        self.assertEqual(ai.status(ai.AGENTS["claude"])["state"], "installed")
+
+    def test_other_agents_do_not_decide(self):
+        for agent in ("codex", "gemini"):
+            rc, out = self.run_main("install", agent, "--yes")
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("--decide", self.cfg(agent).read_text())
+
+    def test_hook_from_before_approvals_is_partial_until_reinstalled(self):
+        a = ai.AGENTS["claude"]
+        old = a.with_hooks({}, LMUX)
+        old["hooks"]["PermissionRequest"][0]["hooks"][0]["command"] = \
+            ai.report_command(LMUX, "claude", "blocked")
+        self.write_cfg("claude", old)
+        self.assertEqual(ai.status(a)["state"], "partial")
+        rc, _ = self.run_main("install", "claude", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertEqual(ai.status(a)["state"], "installed")
+        hooks = json.loads(self.cfg("claude").read_text())["hooks"]["PermissionRequest"]
+        self.assertEqual(len(hooks), 1)   # the old hook was replaced, not kept
+
+
 class TestInstall(_Home):
     def test_install_into_missing_file_creates_it(self):
         rc, out = self.run_main("install", "claude", "--yes")

@@ -171,6 +171,9 @@ done:
  * @param client_fd  File descriptor of the connected client socket.
  * @return 0 if authentication succeeds, -1 if auth fails, -2 if rate limited.
  */
+/* The pid of the client this thread serves (SO_PEERCRED), 0 if unknown. */
+__thread pid_t lmux_tl_peer_pid = 0;
+
 static int verify_socket_credentials(int client_fd) {
     struct ucred cred;
     socklen_t len = sizeof(cred);
@@ -187,6 +190,7 @@ static int verify_socket_credentials(int client_fd) {
     uid_t expected_uid = geteuid();
     
     lmux_log(LMUX_LOG_DEBUG, "server: client UID=%u, daemon UID=%u", cred.uid, expected_uid);
+    lmux_tl_peer_pid = cred.pid;   /* this connection's thread: see approval.answer */
     
     if (cred.uid != expected_uid) {
         lmux_log(LMUX_LOG_WARN, "server: rejected connection from UID %u (expected %u)", 
