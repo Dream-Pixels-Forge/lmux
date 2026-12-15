@@ -175,6 +175,13 @@ Notes for contributors, kept from the maintainers' handoff.
 - The Flatpak manifest pins Python wheel tags to the GNOME SDK's Python. A
   preflight assertion in the manifest fails loudly when the SDK changes;
   re-probe the tags when it does.
+- The Flatpak builds `lmux-gtk` offline from `packaging/cargo-sources.json`,
+  one entry per crate in `gui-rs/Cargo.lock`. After changing Rust
+  dependencies, run `python3 scripts/flatpak-cargo-sources.py`; CI's `lint`
+  job fails while the two disagree.
+- `LMUX_GTK_TIMING=1 lmux-gtk` prints the startup time (to the first frame
+  showing the first workspace's terminals). `tests/test_gui_rs.py` holds a
+  release build with 10 panes under 300 ms (`LMUX_GTK_STARTUP_BUDGET_MS`).
 - Reproduce a failure before fixing it, and when a check fails but the diff
   can't explain it, check the check (a concurrent test runner caused one
   past "regression").

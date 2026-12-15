@@ -15,8 +15,12 @@ pub struct Item {
 
 pub fn open(parent: &impl IsA<gtk::Widget>, items: Vec<Item>) -> adw::Dialog {
     let items = Rc::new(items);
-    let entry =
-        gtk::SearchEntry::builder().placeholder_text("Type a command or a workspace").build();
+    // No search delay: the list must match what was typed by the time
+    // Enter arrives, however fast that is.
+    let entry = gtk::SearchEntry::builder()
+        .placeholder_text("Type a command or a workspace")
+        .search_delay(0)
+        .build();
     let list = gtk::ListBox::new();
     list.add_css_class("boxed-list");
     let scroller = gtk::ScrolledWindow::builder()
@@ -37,11 +41,15 @@ pub fn open(parent: &impl IsA<gtk::Widget>, items: Vec<Item>) -> adw::Dialog {
     body.append(&scroller);
     let dialog = adw::Dialog::builder().title("Commands").content_width(560).child(&body).build();
 
-    // Rows in ranked order; `shown` maps row index to item index.
+    // Rows in ranked order; `shown` maps row index to item index, and
+    // `ranked_for` is the text they were ranked for.
     let shown = Rc::new(std::cell::RefCell::new(Vec::<usize>::new()));
+    let ranked_for = Rc::new(std::cell::RefCell::new(String::new()));
     let fill = {
-        let (items, list, shown) = (items.clone(), list.clone(), shown.clone());
+        let (items, list, shown, last) =
+            (items.clone(), list.clone(), shown.clone(), ranked_for.clone());
         move |query: &str| {
+            *last.borrow_mut() = query.to_string();
             while let Some(r) = list.row_at_index(0) {
                 list.remove(&r);
             }
@@ -83,8 +91,13 @@ pub fn open(parent: &impl IsA<gtk::Widget>, items: Vec<Item>) -> adw::Dialog {
         entry.connect_search_changed(move |e| fill(&e.text()));
     }
     {
-        let (list, run_row) = (list.clone(), run_row.clone());
-        entry.connect_activate(move |_| {
+        let (list, run_row, fill) = (list.clone(), run_row.clone(), fill.clone());
+        entry.connect_activate(move |e| {
+            // Enter can beat search-changed: rank for the text as it is now,
+            // or the first row of an older list would run.
+            if *ranked_for.borrow() != e.text().as_str() {
+                fill(&e.text());
+            }
             let index = list.selected_row().map(|r| r.index()).unwrap_or(0);
             run_row(index);
         });
@@ -109,9 +122,11 @@ pub fn open(parent: &impl IsA<gtk::Widget>, items: Vec<Item>) -> adw::Dialog {
         });
         entry.add_controller(keys);
     }
-    // Not grab_focus(): the dialog picks its focus once mapped, and would
-    // pick the first row (so Enter ran it, whatever was typed).
+    // The dialog picks its own focus once mapped and would pick the first
+    // row (so Enter ran it, whatever was typed): name the search box. Grab
+    // it now as well, so keys typed while the dialog opens go there.
     dialog.set_focus(Some(&entry));
     dialog.present(Some(parent));
+    entry.grab_focus();
     dialog
 }

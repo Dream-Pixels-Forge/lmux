@@ -261,8 +261,11 @@ are Python modules; only bundled ones load without approval.
   thread, through `flatpak-spawn --host` inside a Flatpak. Settings
   (Ctrl+,, `settings.rs`) edit the daemon's config.json through
   `config.set`, which validates and saves; the window applies font,
-  scrollback and theme once the daemon has accepted them.
-  `tests/test_gui_rs.py` drives it under Xvfb.
+  scrollback and theme once the daemon has accepted them. With no daemon
+  on its socket it starts `lmux daemon` in its own session
+  (`autostart.rs`), as the GTK3 GUI does. `lmux-gui` (packaging/) starts
+  it, or the GTK3 GUI with `--gtk3`. `tests/test_gui_rs.py` drives it
+  under Xvfb.
 
 Optional add-ons that are not part of the daemon live in `extensions/`
 (for example `extensions/feeds`, calendar and email feeds).

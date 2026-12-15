@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- The web dashboard (`lmux web`, `web/server.py`) could be driven by any
+  web page you visited while it ran, and by any other user on the machine.
+  It answered every Host name, so a page could rebind its own name to
+  127.0.0.1 (DNS rebinding), load the dashboard, read the command token
+  out of it, and run commands in your terminals. Its read API needed no
+  token at all. Now: requests must name this server in Host (loopback, or
+  the `--host` given); `/api/*` needs the token (header, or the cookie set
+  by signing in with it); the page is only served after signing in, and
+  the token is printed where the server started instead of being served;
+  a browser POST must come from this origin.
+- `lmux web` looked for `web/server.py` in the current directory first, so
+  running it inside a cloned repository ran that repository's script. It
+  now only uses the dashboard next to its own binary or in
+  /usr/share/lmux.
 - The HTTP log server is now opt-in and authenticated. It used to start
   with every daemon on 127.0.0.1:8080 with no access control, so any local
   user could read the daemon's logs, a web page could read them through
@@ -48,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agents in lmux could not see the user's projects, and `lmux agent-hooks`
   could not reach the agents' configs. The Flatpak now has
   `--filesystem=home`.
+- `lmux web --port N` ignored N and always used 8080.
 - A workspace created with a directory could lose it to the daemon's own
   directory, and every pane opened after that started there. The cwd
   tracker read a new pane's directory between fork and exec, before the
@@ -153,6 +168,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   branch (uncommitted and untracked files included): changed files with
   their line counts, and each file's diff in colour. Other workspaces show
   their uncommitted changes. Task cards in the sidebar show +/- totals.
+- The Flatpak ships the new GUI: `lmux-gui` starts `lmux-gtk`, and
+  `lmux-gui --gtk3` the GTK3 GUI for one more release. Crates are vendored
+  for the offline build (`packaging/cargo-sources.json`, generated from
+  `gui-rs/Cargo.lock` by `scripts/flatpak-cargo-sources.py`). The .deb
+  and AppImage keep the GTK3 GUI for now.
+- `lmux-gtk` palette: Enter runs what the typed text ranks first, even
+  when it comes right after the typing. The list used to update 150 ms
+  after the last key, so a quick Enter ran the first row of the old list
+  (usually "New workspace").
+- `lmux-gtk` starts the daemon when none is running (`LMUX_NO_AUTOSTART=1`
+  turns that off), like the GTK3 GUI. Startup with 10 panes: about 170 ms
+  measured under Xvfb, held under 300 ms by a test.
 - `lmux-gtk`: settings (Ctrl+, or the gear): theme, terminal font,
   scrollback, session saving and the shell for new panes. They are the
   daemon's config.json, changed through `config.set`; a value the daemon
