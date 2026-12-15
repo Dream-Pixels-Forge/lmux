@@ -44,6 +44,79 @@ jobs:
       - name: Run unit tests
         run: node scripts/test.mjs --unit
 
+  # The Rust GUI (gui-rs/, Phase 4): formatting, lints, unit tests, the
+  # client's tests against a real daemon, and a release build.
+  gui-rs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libvte-2.91-gtk4-dev \
+            xvfb \
+            xdotool \
+            imagemagick \
+            python3-pil
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt
+          rustup default stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gui-rs/target
+          key: gui-rs-${{ runner.os }}-${{ hashFiles('gui-rs/Cargo.lock') }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Build the daemon (for the client's integration tests)
+        run: node scripts/build-core.mjs && node scripts/build-cli.mjs
+
+      - name: Format
+        working-directory: gui-rs
+        run: cargo fmt --all --check
+
+      - name: Lints
+        working-directory: gui-rs
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        working-directory: gui-rs
+        run: cargo test --locked
+
+      - name: Release build
+        working-directory: gui-rs
+        run: cargo build --locked --release
+
+      - name: GUI end-to-end (Xvfb)
+        env:
+          LMUX_GUI_SHOTS: ${{ runner.temp }}/gui-shots
+        run: |
+          mkdir -p "$LMUX_GUI_SHOTS"
+          python3 tests/test_gui_rs.py
+
+      - name: Keep the GUI tests' screenshots
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gui-rs-screenshots
+          path: ${{ runner.temp }}/gui-shots
+          if-no-files-found: ignore
+
   # The 313-test Python suite is the only full gate: --unit covers the C
   # units, but every daemon behavior (pty, snapshot, harness) is exercised
   # solely through tests/test_integration.py, which nothing in CI ran.
@@ -90,6 +163,13 @@ jobs:
           python3 tests/test_agent_integrations.py
           python3 tests/test_agent_markers.py
           python3 tests/test_lmux_tasks.py
+
+      # The web dashboard and SSH gates (DNS rebinding, sign-in, CSRF,
+      # traversal, XSS, host keys). They ran nowhere until Phase 5.
+      - name: Run security gate tests
+        run: |
+          python3 tests/test_web_gates.py
+          python3 tests/test_ssh_gates.py
 
   sanitizers:
     runs-on: ubuntu-latest
@@ -156,6 +236,9 @@ jobs:
             echo "::error::cppcheck found errors"
             exit 1
           fi
+
+      - name: Flatpak crate list matches gui-rs/Cargo.lock
+        run: python3 scripts/flatpak-cargo-sources.py --check
 
       - name: Check for common issues
         run: |
@@ -248,5 +331,12 @@ jobs:
           # ref name and searches the default remote instead — the first run
           # died with "'build' is not a valid name: Names must contain at
           # least 2 periods" after a fully successful build.
-          flatpak install --user "$PWD/build/flatpak/repo" io.github.lmux.lmux -y
+          # --reinstall: the runtime cache above also restores the app a
+          # previous run installed, and a plain install keeps that stale copy
+          # ("already installed"), so the checks below ran the old build.
+          flatpak install --user --reinstall "$PWD/build/flatpak/repo" io.github.lmux.lmux -y
           flatpak run io.github.lmux.lmux --version
+          # The GUI links against the runtime's GTK4, libadwaita and VTE:
+          # --help returns before opening a display.
+          flatpak run --command=lmux-gtk io.github.lmux.lmux --help
+          flatpak run --command=lmux-gui io.github.lmux.lmux --help

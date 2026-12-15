@@ -1,0 +1,21 @@
+# The lmux GUI in Rust (Phase 4): gtk4-rs + libadwaita + vte4.
+#   client/  lmux-client: the daemon protocol (no GTK), unit + integration tests
+#   app/     lmux-gtk: the GTK4 / libadwaita application
+[workspace]
+resolver = "2"
+members = ["client", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.75"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

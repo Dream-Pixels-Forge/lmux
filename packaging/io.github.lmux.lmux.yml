@@ -2,6 +2,10 @@ app-id: io.github.lmux.lmux
 runtime: org.gnome.Platform
 runtime-version: '50'
 sdk: org.gnome.Sdk
+# Rust for lmux-gtk, the GUI. flatpak-builder picks the branch that matches
+# the SDK's freedesktop base.
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
 command: lmux
 
 finish-args:
@@ -70,6 +74,66 @@ modules:
     cleanup:
       - /lib/python3*/site-packages/nacl/tests
       - /lib/python3*/site-packages/PIL/tests
+
+  # VTE for GTK4. The GNOME runtime ships GTK4 and libadwaita but not VTE,
+  # so it is built here, with its two build dependencies, the way Flathub's
+  # terminal apps do (Ptyxis: same versions, same options).
+  - name: fast_float
+    buildsystem: cmake-ninja
+    cleanup: ['*']
+    sources:
+      - type: git
+        url: https://github.com/fastfloat/fast_float.git
+        tag: v8.3.3
+        commit: dbeabeeb3e6791cb96994c2a7a084c36e62ccfb2
+
+  - name: simdutf
+    buildsystem: cmake-ninja
+    cleanup:
+      - /include
+      - /lib/cmake
+      - /lib/pkgconfig
+    sources:
+      - type: git
+        url: https://github.com/simdutf/simdutf.git
+        tag: v9.3.3
+        commit: 59589cd3df6823cbfdbd253cde3377e7c3e1fe9b
+
+  - name: vte
+    buildsystem: meson
+    config-opts:
+      - --buildtype=release
+      - -Dgtk3=false
+      - -Dgtk4=true
+      - -Dglade=false
+      - -Dgir=false
+      - -Dvapi=false
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/vte/0.84/vte-0.84.1.tar.xz
+        sha256: aca1caa8478aebcdbb1d67897fb3511eb7601debae6810e16a15b6fa25f31ac8
+
+  # The GUI (gui-rs/, Rust). The build sandbox has no network: every crate
+  # in gui-rs/Cargo.lock is a source in cargo-sources.json, fetched and
+  # checked by flatpak-builder beforehand. Regenerate that file when the
+  # lockfile changes: python3 scripts/flatpak-cargo-sources.py (CI checks).
+  - name: lmux-gtk
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/lmux-gtk/cargo
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo --offline build --release --locked --manifest-path gui-rs/Cargo.toml -p lmux-gtk
+      - install -Dm755 gui-rs/target/release/lmux-gtk /app/bin/lmux-gtk
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - gui-rs/target
+          - build
+      - cargo-sources.json
 
   - name: lmux
     buildsystem: simple
@@ -189,14 +253,8 @@ modules:
       - cp -r gui/* /app/lib/lmux/
       - find /app/lib/lmux -name '__pycache__' -exec rm -rf {} + || true
 
-      # --- GUI launcher script ---
-      - mkdir -p /app/bin
-      - |
-        cat > /app/bin/lmux-gui << 'EOF'
-        #!/bin/sh
-        exec python3 /app/lib/lmux/main.py "$@"
-        EOF
-      - chmod 755 /app/bin/lmux-gui
+      # --- GUI launcher: lmux-gtk, or the GTK3 GUI with --gtk3 ---
+      - install -Dm755 packaging/lmux-gui /app/bin/lmux-gui
 
       # --- Desktop entry ---
       - mkdir -p /app/share/applications
@@ -226,10 +284,10 @@ modules:
           <project_license>MIT</project_license>
           <description>
             <p>
-              A native Linux terminal purpose-built for developers running multiple
-              AI coding agents in parallel. Features workspace multiplexing, embedded
-              process monitoring, VPN integration, SSH workspaces, and a phone
-              companion for QR-code pairing.
+              A native Linux terminal for running several AI coding agents at
+              once. A daemon keeps every terminal alive with or without a window;
+              the GUI shows which agents are working, blocked or done, gives each
+              task its own branch and worktree, and shows what each task changed.
             </p>
           </description>
           <url type="homepage">https://github.com/Dream-Pixels-Forge/lmux</url>

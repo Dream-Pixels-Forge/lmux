@@ -1,0 +1,24 @@
+#!/bin/sh
+# lmux-gui: start the lmux GUI.
+#
+#   lmux-gui            the GTK4 GUI (lmux-gtk, in Rust)
+#   lmux-gui --gtk3     the GTK3 GUI (gui/main.py), kept for one release
+#
+# Where lmux-gtk is not installed (a package built without Rust), the
+# GTK3 GUI starts. LMUX_GUI_DIR overrides where the GTK3 GUI's files are.
+here=$(dirname "$(readlink -f "$0")")
+
+gtk3=0
+for a do
+    shift
+    if [ "$a" = "--gtk3" ]; then
+        gtk3=1
+        continue
+    fi
+    set -- "$@" "$a"
+done
+
+if [ "$gtk3" = 0 ] && [ -x "$here/lmux-gtk" ]; then
+    exec "$here/lmux-gtk" "$@"
+fi
+exec python3 "${LMUX_GUI_DIR:-$here/../lib/lmux}/main.py" "$@"

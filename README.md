@@ -122,9 +122,15 @@ node scripts/run.mjs
 ### GUI usage
 
 ```bash
-# Requires GTK3 + VTE
+# The GUI (GTK4, libadwaita, VTE; Rust). It starts the daemon if none runs.
+cd gui-rs && cargo run --release -p lmux-gtk
+
+# The previous GTK3 GUI, kept for one release (GTK3 + VTE)
 python3 gui/main.py
 ```
+
+Installed, `lmux-gui` starts the new GUI and `lmux-gui --gtk3` the GTK3 one.
+The Flatpak ships the new GUI; the .deb and AppImage still ship the GTK3 GUI.
 
 ### Install (Debian/Ubuntu)
 

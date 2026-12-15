@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- The web dashboard (`lmux web`, `web/server.py`) could be driven by any
+  web page you visited while it ran, and by any other user on the machine.
+  It answered every Host name, so a page could rebind its own name to
+  127.0.0.1 (DNS rebinding), load the dashboard, read the command token
+  out of it, and run commands in your terminals. Its read API needed no
+  token at all. Now: requests must name this server in Host (loopback, or
+  the `--host` given); `/api/*` needs the token (header, or the cookie set
+  by signing in with it); the page is only served after signing in, and
+  the token is printed where the server started instead of being served;
+  a browser POST must come from this origin.
+- `lmux web` looked for `web/server.py` in the current directory first, so
+  running it inside a cloned repository ran that repository's script. It
+  now only uses the dashboard next to its own binary or in
+  /usr/share/lmux.
 - The HTTP log server is now opt-in and authenticated. It used to start
   with every daemon on 127.0.0.1:8080 with no access control, so any local
   user could read the daemon's logs, a web page could read them through
@@ -44,6 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- `lmux web --port N` ignored N and always used 8080.
+- A workspace created with a directory could lose it to the daemon's own
+  directory, and every pane opened after that started there. The cwd
+  tracker read a new pane's directory between fork and exec, before the
+  child had moved to the workspace's directory. It now skips a process
+  that has not exec'd yet.
 - `workspace.refresh` set every listening port on the machine as the
   workspace's ports. Ports are now found per workspace.
 - Every workspace showed the same directory and branch (the GUI's or the
@@ -124,6 +144,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- The new GUI, in Rust (`gui-rs/`, gtk4-rs + libadwaita + vte4), first
+  slice: `lmux-gtk` lists workspaces with their agent state and renders the
+  selected workspace's pane, attached to the daemon's terminal, updating
+  from the event stream. `lmux-client` is the daemon protocol as a Rust
+  library. CI builds, lints and tests it. The GTK3 GUI is unchanged.
+- `lmux-gtk` shows each workspace's tabs and splits, one terminal per
+  pane, and follows changes made elsewhere (CLI, agents). Ctrl+Shift+E/D
+  split, X closes a pane, T/W open and close tabs, N adds a workspace and
+  the arrows move focus, also while a terminal has the keyboard (the GTK3
+  GUI's palette key lost to VTE). Task workspaces get a badge.
+- `lmux-gtk`: Ctrl+Shift+U goes to the next agent waiting on you (blocked
+  or failed, longest waiting first), across workspaces and tabs; a header
+  button shows how many there are. Ctrl+Shift+Z zooms the focused pane.
+  Ctrl+K (or Ctrl+Shift+P) opens a command palette with fuzzy ranking over
+  every action and workspace. After a split made elsewhere, the focused
+  terminal keeps the keyboard (the first keys typed used to be lost).
+- `lmux-gtk`: Ctrl+Shift+G shows what a task changed against its base
+  branch (uncommitted and untracked files included): changed files with
+  their line counts, and each file's diff in colour. Other workspaces show
+  their uncommitted changes. Task cards in the sidebar show +/- totals.
+- The Flatpak ships the new GUI: `lmux-gui` starts `lmux-gtk`, and
+  `lmux-gui --gtk3` the GTK3 GUI for one more release. Crates are vendored
+  for the offline build (`packaging/cargo-sources.json`, generated from
+  `gui-rs/Cargo.lock` by `scripts/flatpak-cargo-sources.py`). The .deb
+  and AppImage keep the GTK3 GUI for now.
+- `lmux-gtk` palette: Enter runs what the typed text ranks first, even
+  when it comes right after the typing. The list used to update 150 ms
+  after the last key, so a quick Enter ran the first row of the old list
+  (usually "New workspace").
+- `lmux-gtk` starts the daemon when none is running (`LMUX_NO_AUTOSTART=1`
+  turns that off), like the GTK3 GUI. Startup with 10 panes: about 170 ms
+  measured under Xvfb, held under 300 ms by a test.
+- `lmux-gtk`: settings (Ctrl+, or the gear): theme, terminal font,
+  scrollback, session saving and the shell for new panes. They are the
+  daemon's config.json, changed through `config.set`; a value the daemon
+  refuses is reported and not applied. The font is applied at start.
+- `lmux-gtk` palette: the search box keeps the keyboard. Before, the
+  dialog could move focus to the first row, so Enter ran that row whatever
+  was typed. Closing any dialog gives the keyboard back to the terminal.
 - `lmux task status [NAME]`: branch, ahead/behind, changes, agent state,
   listening ports, and the branch's PR with its review and checks (via
   `gh`). `task list` shows ports, and `task list --pr` the PRs.

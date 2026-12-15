@@ -4,7 +4,10 @@
 
 - **C17** compiler (GCC or Clang)
 - **Node.js** 18+ (build scripts)
-- **Python 3** with PyGObject + VTE (GUI)
+- **Python 3** with PyGObject + VTE (GTK3 GUI)
+- **Rust** (stable) with GTK 4.14+, libadwaita 1.5+ and VTE for GTK4 dev
+  packages (the new GUI in `gui-rs/`; on Debian/Ubuntu:
+  `libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev`)
 - **meson** / ninja (optional native build)
 - **fakeroot** + **dpkg-deb** (for Debian packaging)
 
@@ -29,6 +32,9 @@ node scripts/dev.mjs
 
 # Clean build artifacts
 node scripts/clean.mjs
+
+# The Rust GUI (gui-rs/): run it against a daemon
+cd gui-rs && cargo run -p lmux-gtk -- [--socket PATH]
 ```
 
 ## Test
@@ -52,6 +58,9 @@ python3 tests/benchmarks.py
 # Build with sanitizers (ASan/UBSan)
 node scripts/build-core.mjs --sanitize
 node scripts/test.mjs --sanitize --unit
+
+# The Rust GUI: format, lints, tests (the client's tests start build/lmux)
+cd gui-rs && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 ## Directory Structure
@@ -166,6 +175,13 @@ Notes for contributors, kept from the maintainers' handoff.
 - The Flatpak manifest pins Python wheel tags to the GNOME SDK's Python. A
   preflight assertion in the manifest fails loudly when the SDK changes;
   re-probe the tags when it does.
+- The Flatpak builds `lmux-gtk` offline from `packaging/cargo-sources.json`,
+  one entry per crate in `gui-rs/Cargo.lock`. After changing Rust
+  dependencies, run `python3 scripts/flatpak-cargo-sources.py`; CI's `lint`
+  job fails while the two disagree.
+- `LMUX_GTK_TIMING=1 lmux-gtk` prints the startup time (to the first frame
+  showing the first workspace's terminals). `tests/test_gui_rs.py` holds a
+  release build with 10 panes under 300 ms (`LMUX_GTK_STARTUP_BUDGET_MS`).
 - Reproduce a failure before fixing it, and when a check fails but the diff
   can't explain it, check the check (a concurrent test runner caused one
   past "regression").
