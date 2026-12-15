@@ -122,6 +122,10 @@ lmux applies the following hardening practices:
   and refuses when no prompt is wired (fail closed). Per-extension
   exception isolation in event fan-out is preserved. No sandbox: treat
   an approved extension as fully privileged.
+- **Flatpak sandbox** — lmux is a terminal, so its Flatpak grants
+  `--filesystem=home`: the shells and agents you run in it work on your
+  files with your permissions, as in any terminal. Do not treat the
+  sandbox as a boundary around what you run in lmux.
 - **Task setup scripts (approve by content)** — A repository's
   `.lmux/setup.sh` runs in each new task worktree (`lmux task new`) only
   after the user approves that exact content: its SHA-256 is pinned per
