@@ -7291,6 +7291,134 @@ class TestDaemonOwnedTerminals(unittest.TestCase):
         finally:
             os.close(fd)
 
+    # ── stream attach (Phase 5, THREAT-MODEL.md T13/T16) ─────────────
+
+    def _stream(self, pid):
+        """pane.attach in stream mode: (reply, socket carrying the view)."""
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(self.sock)
+        s.sendall((json.dumps({"cmd": "pane.attach",
+                               "args": {"pane_id": str(pid), "mode": "stream"}})
+                   + "\n").encode())
+        line = b""
+        while not line.endswith(b"\n"):
+            ch = s.recv(1)
+            if not ch:
+                break
+            line += ch
+        return json.loads(line), s
+
+    @staticmethod
+    def _keys(s, data):
+        import struct
+        s.sendall(b"D" + struct.pack(">I", len(data)) + data)
+
+    @staticmethod
+    def _until(s, needle, timeout=5.0):
+        buf = b""
+        s.settimeout(0.2)
+        deadline = time.time() + timeout
+        while time.time() < deadline and needle not in buf:
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+
+    def test_stream_attach_carries_output_and_keys_without_an_fd(self):
+        ws = self._ws()
+        pid = self._split(ws, command="printf 'PRE_%s\\n' STREAM_MARK; exec sh")["id"]
+        _screen_until(self.c, {"pane_id": str(pid)}, "PRE_STREAM_MARK")
+        resp, s = self._stream(pid)
+        try:
+            self.assertTrue(resp.get("ok"), resp)
+            self.assertEqual(resp["result"]["transport"], "stream")
+            self.assertIn(b"PRE_STREAM_MARK", self._until(s, b"PRE_STREAM_MARK"))
+            self._keys(s, b"echo STREAM_$((40+2))\n")
+            self.assertIn(b"STREAM_42", self._until(s, b"STREAM_42"))
+            self.assertIn("STREAM_42",
+                          _screen_until(self.c, {"pane_id": str(pid)}, "STREAM_42"))
+        finally:
+            s.close()
+
+    def test_stream_attach_resize_reaches_child(self):
+        import struct
+        ws = self._ws()
+        pid = self._split(ws)["id"]
+        _resp, s = self._stream(pid)
+        try:
+            s.sendall(b"R" + struct.pack(">HH", 101, 33))
+            time.sleep(0.3)
+            self._keys(s, b"stty size\n")
+            self.assertIn(b"33 101", self._until(s, b"33 101"))
+        finally:
+            s.close()
+
+    def test_stream_attach_keys_split_across_reads(self):
+        """A frame may arrive in pieces (SSH forwards bytes, not frames)."""
+        import struct
+        ws = self._ws()
+        pid = self._split(ws)["id"]
+        _resp, s = self._stream(pid)
+        try:
+            frame = b"D" + struct.pack(">I", 22) + b"echo SPLIT_$((20+22))\n"
+            for i in range(len(frame)):
+                s.sendall(frame[i:i + 1])
+                time.sleep(0.002)
+            self.assertIn(b"SPLIT_42", self._until(s, b"SPLIT_42"))
+        finally:
+            s.close()
+
+    def test_stream_attach_ends_on_a_bad_frame_and_keeps_the_pane(self):
+        import struct
+        ws = self._ws()
+        pid = self._split(ws)["id"]
+        for bad in (b"X\0\0\0\0", b"D" + struct.pack(">I", 70000)):
+            _resp, s = self._stream(pid)
+            try:
+                s.sendall(bad)
+                s.settimeout(5)
+                while s.recv(65536):
+                    pass  # the daemon ends the attach: recv returns b""
+            finally:
+                s.close()
+        panes = self.c.assert_ok("pane.list", {"workspace_id": str(ws)})["panes"]
+        self.assertTrue(any(p["id"] == pid for p in panes), "the pane outlives its viewer")
+
+    def test_stream_attach_survives_a_dropped_connection(self):
+        """T16: the viewer goes away mid-session (network lost); the pane
+        and its process carry on, and a new attach sees what happened."""
+        ws = self._ws()
+        pid = self._split(ws, command="sh -c 'sleep 1; echo AFTER_DROP_$((6*7)); exec sh'")["id"]
+        _resp, s = self._stream(pid)
+        s.close()  # gone before the pane prints
+        time.sleep(1.5)
+        _resp, s = self._stream(pid)
+        try:
+            self.assertIn(b"AFTER_DROP_42", self._until(s, b"AFTER_DROP_42"))
+        finally:
+            s.close()
+
+    def test_a_new_attach_takes_over_the_view(self):
+        ws = self._ws()
+        pid = self._split(ws)["id"]
+        _r1, first = self._stream(pid)
+        _r2, second = self._stream(pid)
+        try:
+            first.settimeout(5)
+            data = b"x"
+            while data:
+                data = first.recv(65536)  # the replaced view ends
+            self._keys(second, b"echo SECOND_$((40+2))\n")
+            self.assertIn(b"SECOND_42", self._until(second, b"SECOND_42"))
+        finally:
+            first.close()
+            second.close()
+
     def test_attach_unknown_pane_fails_without_fd(self):
         resp, fd = _pane_attach(self.sock, 987654)
         self.assertFalse(resp.get("ok"))

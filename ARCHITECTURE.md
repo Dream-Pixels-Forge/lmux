@@ -266,6 +266,18 @@ are Python modules; only bundled ones load without approval.
   (`autostart.rs`), as the GTK3 GUI does. `lmux-gui` (packaging/) starts
   it, or the GTK3 GUI with `--gtk3`. `tests/test_gui_rs.py` drives it
   under Xvfb.
+- Remote (`lmux-gtk --remote [user@]host`, `app/src/remote.rs`): no lmux
+  network port. An SSH tunnel forwards a local socket
+  (`$XDG_RUNTIME_DIR/lmux-remote-<host>.sock`, owner only) to the remote
+  daemon's, which still admits only its own user; a probe over SSH starts
+  that daemon if needed. An fd cannot cross the tunnel, so panes attach
+  as a stream (`pane.attach` mode `stream`): the daemon relays the view pty
+  over the connection (`src/core/server.c`), and the client puts a local
+  pty in front of it (`client/src/stream.rs`) so VTE sees a pty as usual.
+  When the tunnel drops the agents keep running; the window restarts the
+  tunnel and reattaches. Paths a remote daemon reports are its machine's:
+  the diff view and task totals do not run local git on them. Threat
+  model: THREAT-MODEL.md.
 
 Optional add-ons that are not part of the daemon live in `extensions/`
 (for example `extensions/feeds`, calendar and email feeds).
