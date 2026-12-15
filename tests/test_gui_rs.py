@@ -100,6 +100,7 @@ class TestRustGui(unittest.TestCase):
             if pred():
                 return
             time.sleep(0.1)
+        self.save_shot(f"timeout-{self._testMethodName}")
         self.fail(f"timed out waiting for {what}")
 
     def cmd(self, *args):
@@ -270,18 +271,34 @@ class TestRustGui(unittest.TestCase):
 
     def test_palette_runs_a_command(self):
         self.start_gui()
-        self.keys("ctrl+k")
-        time.sleep(0.8)
+        self.open_palette()
         subprocess.run(["xdotool", "type", "--delay", "20", "split below"], env=self.env,
                        check=True)
         time.sleep(0.3)
-        if os.environ.get("LMUX_GUI_SHOTS"):
-            img = self.shot()
-            img and img.save(os.path.join(os.environ["LMUX_GUI_SHOTS"], "palette.png"))
+        self.save_shot("palette")
         self.keys("Return")
         self.wait(lambda: len(self.pane_ids()) == 2, "the palette's split")
         split = next(p for p in self._panes() if p["id"] == max(self.pane_ids()))
         self.assertEqual(split["split_dir"], "v")
+
+    def open_palette(self):
+        """Ctrl+K, then wait until the dialog is on screen before typing."""
+        before = self.shot()
+        self.keys("ctrl+k")
+        if before is None:
+            time.sleep(0.8)
+            return
+        box = (400, 100, 1000, 700)
+        self.wait(lambda: self.shot().crop(box).tobytes() != before.crop(box).tobytes(),
+                  "the palette to open")
+        time.sleep(0.2)
+
+    def save_shot(self, name):
+        """With LMUX_GUI_SHOTS=DIR (CI sets it), keep the screen as DIR/name.png."""
+        if os.environ.get("LMUX_GUI_SHOTS"):
+            img = self.shot()
+            if img is not None:
+                img.save(os.path.join(os.environ["LMUX_GUI_SHOTS"], f"{name}.png"))
 
     def shot(self):
         """The screen, as a PIL image (None without PIL or ImageMagick)."""
@@ -347,8 +364,7 @@ class TestRustGui(unittest.TestCase):
             self.assertGreater(self.count_near(img, green, (0, 50, 285, 400)), 5,
                                "the task card shows its +N count")
         # Go to the task (palette), then Ctrl+Shift+G.
-        self.keys("ctrl+k")
-        time.sleep(0.8)
+        self.open_palette()
         subprocess.run(["xdotool", "type", "--delay", "20", "demo task"], env=self.env, check=True)
         time.sleep(0.3)
         self.keys("Return")
@@ -359,6 +375,8 @@ class TestRustGui(unittest.TestCase):
         after = self.shot()
         if os.environ.get("LMUX_GUI_SHOTS") and after is not None:
             after.save(os.path.join(os.environ["LMUX_GUI_SHOTS"], "diff-view.png"))
+        if before is not None and self.count_near(after, green, (300, 50, 1280, 820)) < 200:
+            self.save_shot("diff-view-failed")
         if before is not None:
             body = (300, 50, 1280, 820)
             self.assertGreater(self.count_near(after, green, body),

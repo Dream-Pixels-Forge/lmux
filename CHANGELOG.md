@@ -149,6 +149,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the offline build (`packaging/cargo-sources.json`, generated from
   `gui-rs/Cargo.lock` by `scripts/flatpak-cargo-sources.py`). The .deb
   and AppImage keep the GTK3 GUI for now.
+- `lmux-gtk` palette: Enter runs what the typed text ranks first, even
+  when it comes right after the typing. The list used to update 150 ms
+  after the last key, so a quick Enter ran the first row of the old list
+  (usually "New workspace").
 - `lmux-gtk` starts the daemon when none is running (`LMUX_NO_AUTOSTART=1`
   turns that off), like the GTK3 GUI. Startup with 10 panes: about 170 ms
   measured under Xvfb, held under 300 ms by a test.
