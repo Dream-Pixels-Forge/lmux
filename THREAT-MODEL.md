@@ -1,0 +1,122 @@
+# Threat model: remote and mobile access (Phase 5)
+
+Phase 5 lets lmux be used from somewhere other than the machine it runs on:
+
+1. **Remote attach.** Attach the GUI to an `lmuxd` on another machine, lose the
+   network, reconnect, and lose no agent.
+2. **Web client.** An opt-in browser client, reachable from another device.
+3. **Phone approvals.** Approve or deny a blocked agent from a phone.
+
+Until now everything stayed on one machine, behind a Unix socket that only its
+owner can open. Each feature here opens a new way in. This document lists what
+can go wrong, what stops it, and which choices are the user's. No Phase 5
+feature code lands before it is agreed.
+
+## What is being protected
+
+| Asset | Why it matters |
+|---|---|
+| **The user's shell** | A terminal is code execution as the user. Anyone who can type into a pane, or make lmux type, owns the account. |
+| **Agent sessions** | Long-running agent work (minutes to hours) must survive disconnects, and must not be steered by anyone but the user. |
+| **Terminal output** | Source code, secrets printed by tools, API keys in env dumps. |
+| **The approval decision** | "Allow this command?" is a security decision; approving the wrong prompt is as bad as typing the command. |
+
+## Where things stand today
+
+- **The daemon socket** (`$XDG_RUNTIME_DIR/lmux.sock`, mode 0600) admits a
+  connection only when `SO_PEERCRED` says it comes from the daemon's own user
+  (`src/core/server.c`, `verify_socket_credentials`). That is the only
+  authentication the daemon has, and it is enough because nothing else is
+  exposed.
+- **The HTTP log server** is off unless asked for, needs a per-start token and
+  checks `Host` (Phase 0).
+- **The web dashboard** (`lmux web`) is opt-in and loopback by default.
+  Reviewing it for this document found that any web page could drive it while it
+  ran (DNS rebinding), and so could other local users. **#97 fixes that**
+  (findings T1-T3 below) and is a prerequisite for the web client.
+
+## Design in one paragraph
+
+Remote attach adds **no new listener**: the GUI talks to a remote daemon through
+an SSH-forwarded Unix socket, so SSH does the authentication and encryption, and
+the remote daemon's `SO_PEERCRED` check still sees its own user (sshd connects as
+that user). The web client is the existing dashboard server grown a terminal
+view, **bound to loopback**; reaching it from another device goes through a
+tunnel the user already trusts (SSH, or Tailscale's encrypted network), not
+through a port lmux opens to the LAN. Phones get **scoped, revocable device
+tokens** that can do one thing: answer the approval prompt of a blocked agent,
+bound to that exact prompt.
+
+## Threats
+
+Each threat has an id used in tests and commit messages.
+
+### Web surface (dashboard and web client)
+
+| Id | Threat | Mitigation | Status |
+|---|---|---|---|
+| **T1** | **DNS rebinding.** A web page the user visits rebinds its name to 127.0.0.1 and talks to the dashboard as same-origin. | `Host` must name this server (loopback, or the `--host` given), else 421. | Fixed in #97 |
+| **T2** | **Other local users.** Anyone on the machine can reach a loopback port. | Every `/api/*` needs the token; `/` is a sign-in form; the token is printed to the starting terminal, never served. | Fixed in #97 |
+| **T3** | **Cross-port CSRF.** Cookies are not scoped by port, so a page on another localhost port sends ours. | `SameSite=Strict` cookie, plus a browser POST must carry this server's `Origin`. | Fixed in #97 |
+| T4 | **Token leakage** through URLs, browser history, proxies or logs. | Tokens never in query strings (rejected); cookie is `HttpOnly`; a new token every start; device tokens stored hashed (see T9). | Partly (#97); device tokens in 5.3 |
+| T5 | **Eavesdropping** on a non-loopback connection (plain HTTP on a LAN or café Wi-Fi). | The server binds loopback only. Remote reach goes through SSH (`ssh -L`) or Tailscale (WireGuard). A non-loopback `--host` is refused unless it is a Tailscale address, or the user passes an explicit `--insecure-listen`. No home-grown TLS. | 5.2 |
+| T6 | **Hostile terminal output in the browser.** Escape sequences that set the clipboard (OSC 52), open links, or inject markup. | The terminal is rendered by a terminal emulator (xterm.js), never as HTML. OSC 52 clipboard writes are off in the web client; links need a click and show the target. Strict CSP (`default-src 'self'`), `frame-ancestors 'none'`, no inline script. | 5.2 |
+| T7 | **Tampered client code.** The web client's JavaScript is the trust anchor for what the user sees and types. | Vendored, pinned xterm.js in the repo (no CDN at runtime); served only by the lmux server; CSP blocks other sources. | 5.2 |
+| T8 | **Resource exhaustion.** Many connections or a slow reader pile up output. | Bounded per-connection buffers (drop oldest output, never input), connection cap, idle timeout on unauthenticated sockets. | 5.1 / 5.2 |
+
+### Phones and approvals
+
+| Id | Threat | Mitigation | Status |
+|---|---|---|---|
+| T9 | **A lost or stolen phone.** | Device tokens are **scoped** (approve/deny only, see T10), expire (30 days by default), are listed and revocable (`lmux devices`, `lmux devices revoke`), and are stored hashed by the daemon. Pairing is a QR code shown on the machine itself, valid for 2 minutes, single use. | 5.3 |
+| T10 | **Approval as a backdoor to the shell.** An approval endpoint that sends keystrokes can be abused to type anything. | Approvals send no free text. Each agent adapter maps *approve* and *deny* to its own fixed key sequence (e.g. Claude Code's menu choice). A device token cannot read terminal output or send keys. | 5.3 |
+| T11 | **Approving the wrong prompt** (TOCTOU). The agent moved on between the phone showing a prompt and the tap. | An approval names the pane, the agent state's `since_ms` and the prompt text's hash. The daemon applies it only if the pane is still blocked on that same prompt; otherwise it answers "stale" and the phone refreshes. | 5.3 |
+| T12 | **Spoofed prompts.** An agent, or text it prints, fakes a prompt to get a dangerous command approved. | The phone shows the prompt text verbatim, with the agent and workspace, and approvals come only from agents that report through their hook (`agent.report`), not from OSC-inferred state. This is the same trust as the desktop prompt; lmux does not add any. | 5.3 |
+
+### Remote attach
+
+| Id | Threat | Mitigation | Status |
+|---|---|---|---|
+| T13 | **Someone else attaching to the remote daemon.** | No new listener. The socket is reached with `ssh -L local.sock:remote.sock`; SSH authenticates the user, and the remote daemon still requires its own UID (`SO_PEERCRED` sees sshd running as that user). Host keys use `accept-new`, as the GUI's SSH support already does. | 5.1 |
+| T14 | **The local forwarded socket.** Another local user connects to the forwarded end. | OpenSSH creates it with `StreamLocalBindMask` 0177 (owner only); lmux puts it in `$XDG_RUNTIME_DIR` (0700) and the client's existing check refuses a socket it does not own. | 5.1 |
+| T15 | **A compromised or hostile remote daemon** attacking the local machine through the GUI. | The local GUI treats a remote daemon's data as untrusted. Paths it reports are *remote* paths: the diff view and anything else that runs local tools on a daemon-supplied path must ask the remote daemon instead. Terminal output is rendered by VTE as today, but OSC 52 clipboard writes from remote panes are off by default. Notifications show which machine they came from. | 5.1 |
+| T16 | **Losing work on disconnect** (the acceptance test). | Panes and agents live in the daemon, not the connection; a dropped attach leaves them running. The client reconnects with backoff and resumes from the event stream's `seq`. | 5.1 |
+
+`pane.attach` hands over the pane's pty as a file descriptor (`SCM_RIGHTS`), which
+cannot cross an SSH forward. Remote attach therefore needs a **byte-stream attach**:
+the connection itself carries pane output and keystrokes after the JSON reply,
+with resizes as framed control messages. This is the main new daemon code in
+5.1; it is reachable only through the existing owner-only socket, and its
+buffers are bounded (T8).
+
+## Out of scope
+
+- **A multi-user or shared server.** lmux remains one user's tool. Sharing a
+  session with someone else is a different threat model and is not planned.
+- **A hosted relay or cloud service.** Nothing leaves the user's machines except
+  through tunnels the user sets up.
+- **Protecting the user from their own agents.** An agent with the user's
+  shell can already do anything the user can; lmux shows and routes its
+  prompts, it does not sandbox it.
+
+## Decisions for the user
+
+| # | Question | Recommendation |
+|---|---|---|
+| D1 | How does the web client reach another device? | **Loopback only, plus the user's own tunnel** (SSH, Tailscale). A LAN listener needs `--insecure-listen` and prints a warning. lmux does not manage TLS certificates. |
+| D2 | What can a phone do? | **Approve or deny a blocked agent, nothing else.** A full terminal on the phone can come later as a separate, explicitly enabled scope. |
+| D3 | How long does a paired phone stay paired? | **30 days**, renewable, revocable at any time from the CLI and GUI. |
+| D4 | How does the GUI reach a remote daemon? | **An SSH-forwarded Unix socket** (`lmux-gtk --remote user@host`), using the user's SSH config and keys. No lmux network port. |
+
+## Order of work
+
+| Step | PR | Contents | Threats |
+|---|---|---|---|
+| 5.0 | #97 | Dashboard access fix (prerequisite) | T1-T3 |
+| 5.1 | remote domain | Byte-stream attach; `lmux-gtk --remote`; reconnect; remote paths stay remote | T8, T13-T16 |
+| 5.2 | web client | Terminal view in the dashboard (xterm.js, vendored); loopback bind; CSP | T4-T8 |
+| 5.3 | approvals | Device pairing (QR), scoped tokens, approve/deny bound to the prompt | T9-T12 |
+
+Every threat above gets a test named after its id, the way #97's tests are, and
+the done gate for Phase 5 is the plan's: attach to a remote box, lose the
+network, reconnect, and no agent is lost.
