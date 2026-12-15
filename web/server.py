@@ -12,10 +12,14 @@ Endpoints:
     GET  /api/notifications — list notifications
     GET  /                  — dashboard UI
 """
+import base64
 import http.server
+import ipaddress
 import json
 import os
 import secrets
+import socket
+import struct
 import sys
 import socketserver
 import threading
@@ -42,6 +46,45 @@ WEB_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 WEB_TOKEN = secrets.token_hex(32)
 WEB_TOKEN_HEADER = "X-Lmux-Token"
 WEB_COOKIE = "lmux_web"
+
+# Every response: scripts and styles from this origin only (no inline
+# script: web/app.js), never framed, no referrer. 'unsafe-inline' styles
+# because xterm.js sizes its rows with a <style> element; the page holds
+# no secret for CSS to leak, and images/fonts/connections stay same-origin.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+       "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+# Web terminal sessions (THREAT-MODEL.md T8): each is a stream attach to
+# the daemon (pane.attach mode "stream"), opened by GET /api/term/stream
+# and fed by POST /api/term/input and /api/term/resize.
+TERM_MAX_SESSIONS = 16
+TERM_MAX_INPUT = 64 * 1024
+_term_sessions = {}            # session id -> (socket, lock)
+_term_lock = threading.Lock()
+
+# Who may listen beyond loopback (THREAT-MODEL.md D1/T5): Tailscale's
+# addresses (its network encrypts and authenticates), or anything with an
+# explicit --insecure-listen.
+TAILSCALE_NETS = (ipaddress.ip_network("100.64.0.0/10"),
+                  ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+
+
+def listen_allowed(host, insecure=False):
+    """(allowed, why) for binding the dashboard to `host`."""
+    if host in LOOPBACK_NAMES:
+        return True, "loopback"
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        ip = None
+    if ip is not None and any(ip in n for n in TAILSCALE_NETS):
+        return True, "tailscale"
+    if insecure:
+        return True, "insecure"
+    return False, ("not loopback or a Tailscale address; reach the dashboard "
+                   "through SSH (ssh -L) or Tailscale instead, or pass "
+                   "--insecure-listen to serve plain HTTP on this address")
 LOOPBACK_NAMES = ("127.0.0.1", "localhost", "::1")
 
 # Who may use the dashboard:
@@ -62,12 +105,12 @@ SIGN_IN_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><title>lmux</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="/style.css"></head>
-<body><main style="max-width:28rem;margin:4rem auto;padding:0 1rem">
+<body><main class="sign-in">
 <h1>lmux</h1>
 <p>Paste the token printed where <code>web/server.py</code> was started.</p>
 <form method="post" action="/login">
 <input name="token" type="password" autocomplete="off" autofocus
-       style="width:100%" aria-label="Token">
+       aria-label="Token">
 <p><button type="submit">Sign in</button></p>
 </form>__ERROR__</main></body></html>
 """
@@ -81,6 +124,10 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
     client = None  # Set by main()
     web_token = WEB_TOKEN  # Per-boot auth token (ISS-0018)
     extra_host = None  # a non-loopback --host, set by main()
+    # T8: a connection that sends nothing for 30 s is dropped (a stalled or
+    # idle client cannot hold a thread). Terminal streams send a keepalive
+    # every 15 s, so they stay open while the browser reads.
+    timeout = 30
     eventslients = []  # SSE client connections
 
     # ── who may ask ──────────────────────────────────────────
@@ -145,6 +192,10 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
             self._json_response(self._api_agents())
         elif path == "/api/notifications":
             self._json_response(self._api_notifications())
+        elif path == "/api/panes":
+            self._json_response(self._api_panes())
+        elif path == "/api/term/stream":
+            self._term_stream(urllib.parse.parse_qs(parsed.query))
         elif path == "/api/ping":
             self._json_response({"ok": True, "version": "1.2.0"})
         elif path == "/" or path == "/index.html":
@@ -170,6 +221,9 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/login":
             self._sign_in()
+            return
+        if parsed.path in ("/api/term/input", "/api/term/resize"):
+            self._term_post(parsed.path)
             return
         if parsed.path == "/api/command":
             content_length = int(self.headers.get("Content-Length", 0))
@@ -235,15 +289,25 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def end_headers(self):
+        """Security headers on every response, errors included."""
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        # same-origin, not no-referrer: under no-referrer browsers send
+        # "Origin: null" on form POSTs, which the Origin check refuses.
+        self.send_header("Referrer-Policy", "same-origin")
+        super().end_headers()
+
     def _serve_index(self):
-        """Serve the dashboard with the per-boot token injected same-origin."""
+        """The dashboard (signed-in browsers only). It carries no token:
+        the sign-in cookie authenticates its requests."""
         filepath = os.path.join(WEB_DIR, "index.html")
         if not os.path.isfile(filepath):
             self.send_error(404)
             return
         with open(filepath, "rb") as f:
-            body = f.read().replace(b"__LMUX_WEB_TOKEN__",
-                                    self.web_token.encode())
+            body = f.read()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Cache-Control", "no-store")
@@ -326,6 +390,141 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
         """Get agent list."""
         return self.client.send("agent.list")
 
+    def _api_panes(self):
+        """Every pane, with its workspace's title, for the terminal picker."""
+        wss = self.client.send("workspace.list") or {}
+        out = []
+        for ws in (wss.get("result") or {}).get("workspaces", []):
+            r = self.client.send("pane.list", {"workspace_id": str(ws.get("id"))}) or {}
+            for p in (r.get("result") or {}).get("panes", []):
+                out.append({"id": p.get("id"), "workspace_id": ws.get("id"),
+                            "workspace": ws.get("title", ""),
+                            "surface_id": p.get("surface_id")})
+        return {"ok": True, "result": {"panes": out}}
+
+    # ── web terminal ────────────────────────────────────────
+
+    def _daemon_socket(self):
+        path = getattr(self.client, "path", None)
+        if not path:
+            raise OSError("no daemon socket")
+        verify = getattr(self.client, "_verify_socket", None)
+        if verify:
+            verify()  # ours, and a socket: the same check the client makes
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(path)
+        return s
+
+    def _term_stream(self, query):
+        """GET /api/term/stream?pane_id=N: the pane as server-sent events.
+        First `session` (the id for input and resize), then `out` (base64
+        output) until `end`."""
+        pane = (query.get("pane_id") or [""])[0]
+        if not pane.isdigit():
+            self._json_response({"ok": False, "error": "pane_id"}, 400)
+            return
+        with _term_lock:
+            busy = len(_term_sessions) >= TERM_MAX_SESSIONS
+        if busy:
+            self._json_response({"ok": False, "error": "too many terminals"}, 503)
+            return
+        try:
+            d = self._daemon_socket()
+            d.sendall((json.dumps({"cmd": "pane.attach",
+                                   "args": {"pane_id": pane, "mode": "stream"}})
+                       + "\n").encode())
+            line = b""
+            while not line.endswith(b"\n") and len(line) < 65536:
+                ch = d.recv(1)
+                if not ch:
+                    break
+                line += ch
+            reply = json.loads(line or b"{}")
+        except (OSError, ValueError) as e:
+            self._json_response({"ok": False, "error": f"daemon: {e}"}, 502)
+            return
+        if not reply.get("ok") or (reply.get("result") or {}).get("transport") != "stream":
+            d.close()
+            self._json_response({"ok": False, "error": reply.get("error", "attach failed")}, 404)
+            return
+        sid = secrets.token_urlsafe(24)
+        with _term_lock:
+            _term_sessions[sid] = (d, threading.Lock())
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(f"event: session\ndata: {sid}\n\n".encode())
+            self.wfile.flush()
+            d.settimeout(15)
+            while True:
+                try:
+                    chunk = d.recv(16384)
+                except socket.timeout:
+                    self.wfile.write(b": ping\n\n")  # notice a gone browser
+                    self.wfile.flush()
+                    continue
+                if not chunk:
+                    self.wfile.write(b"event: end\ndata: \n\n")
+                    self.wfile.flush()
+                    break
+                self.wfile.write(b"event: out\ndata: " + base64.b64encode(chunk) + b"\n\n")
+                self.wfile.flush()
+        except (OSError, ValueError):
+            pass  # the browser went away
+        finally:
+            with _term_lock:
+                _term_sessions.pop(sid, None)
+            try:
+                d.close()
+            except OSError:
+                pass
+
+    def _term_post(self, path):
+        """POST /api/term/input {session, data: base64} or
+        /api/term/resize {session, cols, rows}."""
+        length = min(int(self.headers.get("Content-Length", 0) or 0), TERM_MAX_INPUT * 2)
+        try:
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            self._json_response({"ok": False, "error": "Invalid JSON"}, 400)
+            return
+        if not self._check_post_token(data):
+            self._json_response({"ok": False, "error": "unauthorized"}, 401)
+            return
+        with _term_lock:
+            entry = _term_sessions.get(str(data.get("session", "")))
+        if not entry:
+            self._json_response({"ok": False, "error": "no such terminal"}, 404)
+            return
+        sock, lock = entry
+        try:
+            if path == "/api/term/input":
+                raw = base64.b64decode(str(data.get("data", "")), validate=True)
+                if len(raw) > TERM_MAX_INPUT:
+                    self._json_response({"ok": False, "error": "too much input"}, 413)
+                    return
+                frame = b"D" + struct.pack(">I", len(raw)) + raw
+            else:
+                cols, rows = int(data.get("cols", 0)), int(data.get("rows", 0))
+                if not (0 < cols <= 1000 and 0 < rows <= 1000):
+                    self._json_response({"ok": False, "error": "size"}, 400)
+                    return
+                frame = b"R" + struct.pack(">HH", cols, rows)
+            with lock:
+                sock.sendall(frame)
+        except (ValueError, TypeError):
+            self._json_response({"ok": False, "error": "bad request"}, 400)
+            return
+        except OSError:
+            self._json_response({"ok": False, "error": "terminal closed"}, 410)
+            return
+        self._json_response({"ok": True})
+
     def _api_notifications(self):
         """Get notification list."""
         return self.client.send("notification.list")
@@ -350,7 +549,15 @@ def main():
     parser = argparse.ArgumentParser(description="lmux web dashboard")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--insecure-listen", action="store_true",
+                        help="allow a non-loopback, non-Tailscale --host "
+                             "(plain HTTP: anyone on that network can watch)")
     args = parser.parse_args()
+
+    allowed, why = listen_allowed(args.host, args.insecure_listen)
+    if not allowed:
+        print(f"lmux web: refusing to listen on {args.host}: {why}", file=sys.stderr)
+        sys.exit(2)
 
     client = DaemonClient()
     LmuxAPIHandler.client = client
@@ -362,10 +569,10 @@ def main():
           flush=True)
     print(f"Sign in with this token (scripts: header {WEB_TOKEN_HEADER}):\n"
           f"  {WEB_TOKEN}", flush=True)
-    if args.host not in ("127.0.0.1", "::1", "localhost"):
-        print(f"WARNING: web dashboard bound to non-loopback host "
-              f"{args.host!r} — the dashboard has no TLS and the POST "
-              f"token is bearer-only. Prefer --host 127.0.0.1.",
+    if why == "insecure":
+        print(f"WARNING: serving plain HTTP on {args.host!r}: anyone on that "
+              f"network can read the terminals and the sign-in token. "
+              f"Prefer 127.0.0.1 with ssh -L, or a Tailscale address.",
               file=sys.stderr)
     print("Press Ctrl+C to stop", flush=True)
 

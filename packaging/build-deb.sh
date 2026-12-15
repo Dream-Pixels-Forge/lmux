@@ -82,11 +82,8 @@ find "$BUILD_DIR/usr/lib/${PACKAGE}/gui" -type d -name '__pycache__' -exec rm -r
 # ─── 5. Install web dashboard ──────────────────────────────────────
 echo "==> Installing web dashboard..."
 if [[ -d web ]]; then
-    for f in web/*; do
-        if [[ -f "$f" ]]; then
-            cp "$f" "$BUILD_DIR/usr/lib/${PACKAGE}/web/"
-        fi
-    done
+    # Recursive: the web terminal's vendored xterm.js is in web/vendor/.
+    cp -r web/. "$BUILD_DIR/usr/lib/${PACKAGE}/web/"
     # Strip __pycache__ from web if present
     find "$BUILD_DIR/usr/lib/${PACKAGE}/web" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
 fi
