@@ -174,13 +174,13 @@ static void task_json(char **res, size_t *cap, int *written, lmux_workspace *ws)
         "{\"name\":\"%s\",\"title\":\"%s\",\"repo\":\"%s\",\"root\":\"%s\","
         "\"branch\":\"%s\",\"checked_out\":\"%s\",\"base\":\"%s\",\"agent\":\"%s\","
         "\"created\":%u,\"workspace_id\":%u,\"pane_id\":%u,\"root_exists\":%s,"
-        "\"agent_state\":\"%s\",\"agent_reason\":\"%s\"}",
+        "\"agent_state\":\"%s\",\"agent_reason\":\"%s\",\"ports\":[%s]}",
         JESC(ws->task.name), JESC(ws->title), JESC(ws->task.repo), JESC(ws->task.root),
         JESC(ws->task.branch), JESC(live), JESC(ws->task.base), JESC(ws->task.agent),
         ws->task.created, ws->id, first ? first->id : 0u,
         access(ws->task.root, F_OK) == 0 ? "true" : "false",
         lmux_agent_state_name(ap ? (lmux_agent_state)ap->agent_state : LMUX_AGENT_NONE),
-        ap ? JESC(ap->agent_reason) : "");
+        ap ? JESC(ap->agent_reason) : "", ws->ports);
 }
 
 #define TASK_ERR(code, msg) \
@@ -331,4 +331,165 @@ int cmd_task_remove(lmux_cmd_ctx *c) {
 done:
     CMD_SAVE;
     return CMD_DONE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Listening ports per workspace                                       */
+/*                                                                     */
+/* A dev server started in a pane (npm run dev, cargo run, ...) stays  */
+/* in the session of the pane's shell, which forkpty made a session    */
+/* leader. Every few seconds: map LISTEN sockets (/proc/net/tcp, tcp6) */
+/* to their inodes, find processes whose session is a pane's, and read */
+/* their fds for those inodes. ws->ports becomes "3000,5173".          */
+/* ------------------------------------------------------------------ */
+
+#define PORT_SCAN_MS 3000
+#define MAX_LISTEN   512
+
+typedef struct { unsigned long inode; unsigned port; } listen_sock;
+
+static size_t read_listeners(listen_sock *out, size_t cap) {
+    size_t n = 0;
+    static const char *const files[] = {"/proc/net/tcp", "/proc/net/tcp6", NULL};
+    for (int fi = 0; files[fi]; fi++) {
+        FILE *f = fopen(files[fi], "r");
+        if (!f) continue;
+        char line[512];
+        if (!fgets(line, sizeof line, f)) { fclose(f); continue; }   /* header */
+        while (n < cap && fgets(line, sizeof line, f)) {
+            char local[128], st[8];
+            unsigned long inode = 0;
+            /* sl local rem st tx:rx tr:when retrnsmt uid timeout inode */
+            if (sscanf(line, " %*s %127s %*s %7s %*s %*s %*s %*s %*s %lu",
+                       local, st, &inode) != 3)
+                continue;
+            if (strcmp(st, "0A") != 0 || inode == 0) continue;   /* LISTEN */
+            char *colon = strrchr(local, ':');
+            if (!colon) continue;
+            out[n].inode = inode;
+            out[n].port = (unsigned)strtoul(colon + 1, NULL, 16);
+            n++;
+        }
+        fclose(f);
+    }
+    return n;
+}
+
+/* Session id of a process, from /proc/<pid>/stat, or -1. */
+static long proc_session(const char *pid) {
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/%s/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *rp = strrchr(buf, ')');      /* the command name may hold spaces */
+    if (!rp) return -1;
+    long ppid, pgrp, sid;
+    char state;
+    if (sscanf(rp + 1, " %c %ld %ld %ld", &state, &ppid, &pgrp, &sid) != 4) return -1;
+    return sid;
+}
+
+static void add_port(char *list, size_t cap, unsigned port) {
+    char p[16];
+    snprintf(p, sizeof p, "%u", port);
+    /* Keep it a sorted, unique comma list. */
+    unsigned vals[64];
+    size_t nv = 0;
+    for (char *s = list; *s && nv < 63;) {
+        vals[nv++] = (unsigned)strtoul(s, &s, 10);
+        if (*s == ',') s++;
+    }
+    for (size_t i = 0; i < nv; i++) if (vals[i] == port) return;
+    vals[nv++] = port;
+    for (size_t i = 1; i < nv; i++)
+        for (size_t j = i; j > 0 && vals[j - 1] > vals[j]; j--) {
+            unsigned t = vals[j]; vals[j] = vals[j - 1]; vals[j - 1] = t;
+        }
+    size_t w = 0;
+    list[0] = 0;
+    for (size_t i = 0; i < nv && w + 8 < cap; i++)
+        w += (size_t)snprintf(list + w, cap - w, "%s%u", i ? "," : "", vals[i]);
+}
+
+/* Called from the tick under the write lock. */
+void app_scan_ports(lmux_app *app) {
+    static long last;
+    long now = now_mono_ms();
+    if (!app || now - last < PORT_SCAN_MS) return;
+    last = now;
+
+    /* Pane sessions -> workspace. */
+    size_t ns = 0, cap = 64;
+    struct { pid_t sid; size_t ws; } *sess = malloc(cap * sizeof *sess);
+    if (!sess) return;
+    for (size_t w = 0; w < app->workspaces.len; w++) {
+        lmux_workspace *ws = app->workspaces.items[w];
+        for (size_t s = 0; s < ws->surfaces.len; s++) {
+            lmux_surface *sf = ws->surfaces.items[s];
+            for (size_t p = 0; p < sf->panes.len; p++) {
+                lmux_pane *pn = sf->panes.items[p];
+                if (pn->child_pid <= 0 || pn->pty_eof) continue;
+                if (ns == cap) {
+                    void *t = realloc(sess, (cap *= 2) * sizeof *sess);
+                    if (!t) { free(sess); return; }
+                    sess = t;
+                }
+                sess[ns].sid = pn->child_pid;
+                sess[ns].ws = w;
+                ns++;
+            }
+        }
+    }
+    char (*found)[sizeof ((lmux_workspace *)0)->ports] =
+        calloc(app->workspaces.len ? app->workspaces.len : 1, sizeof *found);
+    listen_sock *ls = malloc(MAX_LISTEN * sizeof *ls);
+    size_t nl = (found && ls && ns) ? read_listeners(ls, MAX_LISTEN) : 0;
+
+    if (nl) {
+        DIR *proc = opendir("/proc");
+        struct dirent *de;
+        while (proc && (de = readdir(proc)) != NULL) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            long sid = proc_session(de->d_name);
+            if (sid <= 0) continue;
+            size_t wsi = (size_t)-1;
+            for (size_t i = 0; i < ns; i++)
+                if (sess[i].sid == (pid_t)sid) { wsi = sess[i].ws; break; }
+            if (wsi == (size_t)-1) continue;
+            char fdpath[64];
+            snprintf(fdpath, sizeof fdpath, "/proc/%s/fd", de->d_name);
+            DIR *fds = opendir(fdpath);
+            struct dirent *fe;
+            while (fds && (fe = readdir(fds)) != NULL) {
+                if (fe->d_name[0] == '.') continue;
+                char lpath[320], target[64];
+                snprintf(lpath, sizeof lpath, "%s/%s", fdpath, fe->d_name);
+                ssize_t tl = readlink(lpath, target, sizeof target - 1);
+                if (tl <= 0) continue;
+                target[tl] = 0;
+                unsigned long inode;
+                if (sscanf(target, "socket:[%lu]", &inode) != 1) continue;
+                for (size_t i = 0; i < nl; i++)
+                    if (ls[i].inode == inode)
+                        add_port(found[wsi], sizeof found[wsi], ls[i].port);
+            }
+            if (fds) closedir(fds);
+        }
+        if (proc) closedir(proc);
+    }
+    for (size_t w = 0; found && w < app->workspaces.len; w++) {
+        lmux_workspace *ws = app->workspaces.items[w];
+        if (strcmp(ws->ports, found[w]) == 0) continue;
+        snprintf(ws->ports, sizeof ws->ports, "%s", found[w]);
+        lmux_event_push(app, "workspace.updated", "workspace",
+                        "\"id\":%u,\"cwd\":\"%s\",\"git_branch\":\"%s\",\"ports\":[%s]",
+                        ws->id, lmux_json_esc(ws->cwd), lmux_json_esc(ws->git_branch),
+                        ws->ports);
+    }
+    free(found);
+    free(ls);
+    free(sess);
 }

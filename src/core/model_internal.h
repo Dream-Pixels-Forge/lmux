@@ -862,6 +862,7 @@ lmux_pane *workspace_agent_headline(lmux_workspace *ws, int *counts);
 /* task.c */
 bool git_head_branch(const char *dir, char *out, size_t cap);
 void workspace_track_cwd(lmux_app *app, lmux_workspace *ws);
+void app_scan_ports(lmux_app *app);
 lmux_workspace *lmux_workspace_create_at(lmux_app *a, const char *title,
                                          const char *cwd, const char *command);
 int cmd_task_create(lmux_cmd_ctx *c);

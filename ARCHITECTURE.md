@@ -57,7 +57,10 @@ Panes record `split_from` / `split_dir`, so a client can rebuild the split
 tree. A pane starts in its workspace's directory. A workspace's `cwd` and
 `git_branch` follow its focused pane (read from `/proc/<pid>/cwd` and the
 repository's `HEAD` once a second, without forking; `workspace.updated` on
-change), except for a task, which stays on its worktree.
+change), except for a task, which stays on its worktree. Every 3 s the tick
+also finds the TCP ports each workspace's processes listen on (sessions of
+its panes' shells matched against LISTEN sockets in `/proc/net/tcp{,6}`),
+reported as `ports` in `workspace.list` and on tasks.
 
 **Tasks** (`src/core/task.c`) are workspaces bound to a git worktree and
 branch: `task.create` registers a worktree as a task, `task.list` /
@@ -78,7 +81,18 @@ counts. `task archive` removes the worktree and keeps the branch; `task
 rm` also deletes the branch if it is merged (or with `--force`). Both
 close the workspace first and refuse uncommitted changes. `task doctor
 [--fix]` finds worktrees git still has but no task owns, tasks whose
-worktree is gone, and stray directories. Windows, session groups, paste buffers, hooks, feed panels and
+worktree is gone, and stray directories.
+
+Reviewing a task: `task diff` shows its changes against the merge base
+with its base branch, uncommitted work included (`--pane` opens that in a
+pane of the task's workspace); `task commit -m` commits everything in the
+worktree; `task push` and `task pr` push the branch and open a pull
+request with `gh pr create --base <base> --head <branch>`. `task status`
+and `task list --pr` add the PR's state, review and checks from `gh pr
+view`; that is network, so it stays in the CLI and never in the daemon. Inside a task's
+worktree the name can be omitted.
+
+Windows, session groups, paste buffers, hooks, feed panels and
 notifications hang off the same `lmux_app` state. One `pthread_rwlock_t`
 guards the model; read-only commands take the read lock.
 
@@ -216,6 +230,40 @@ notification rings and settings. `daemon_client.py` is the socket client and
 starts the daemon when none answers. Sidebar extensions (`extensions.py`)
 are Python modules; only bundled ones load without approval.
 
+**The new GUI (Phase 4) is Rust** on gtk4-rs, libadwaita and vte4, in
+`gui-rs/`, and will replace the GTK3 one (kept behind a flag until it does):
+
+- `gui-rs/client` (`lmux-client`): the daemon protocol, no GTK. Typed
+  replies (`Workspace`, `Pane`, `Task`, `AgentStates`), the event stream,
+  and `pane.attach`, whose pty arrives as `SCM_RIGHTS`. It refuses a socket
+  that is not ours, like the CLI.
+- `gui-rs/app` (`lmux-gtk`): a libadwaita window. The sidebar lists
+  workspaces with their agent state (`markers.rs`, the same rules as
+  `gui/agent_markers.py`), tasks with a badge. The content shows the
+  selected workspace (`view.rs`): its tabs in an `adw::TabView`, each tab's
+  panes in `gtk::Paned`s rebuilt from the daemon's `split_from` /
+  `split_dir` (`layout.rs`), one VTE per pane attached with `pane.attach`.
+  Terminals are cached by pane id and moved, not re-attached; a tab is
+  rebuilt only when its split tree changes, and focus is put back after.
+  The event stream drives refreshes; when the daemon is down it shows that
+  and reconnects. Keys match the GTK3 GUI (Ctrl+Shift+E/D split, X close,
+  T/W tabs, N workspace, arrows move focus) and work while a terminal has
+  the keyboard. Ctrl+Shift+U walks the agents waiting on the user, longest
+  waiting first (`attention.rs`, from `agent.states`), switching workspace
+  and tab as needed; the header counts them. Ctrl+Shift+Z zooms the
+  focused pane. Ctrl+K or Ctrl+Shift+P opens the command palette
+  (`palette.rs`): every action and "Go to" each workspace, ranked by
+  `fuzzy.rs` (prefix, word starts, runs of letters). Ctrl+Shift+G shows
+  what the workspace changed (`diffview.rs`): a task against the merge
+  base of its base branch, working tree and untracked files included, as
+  `lmux task diff` does; any other workspace against HEAD in its cwd. Task
+  cards show the same +/- totals. Git runs in `diff.rs`, off the main
+  thread, through `flatpak-spawn --host` inside a Flatpak. Settings
+  (Ctrl+,, `settings.rs`) edit the daemon's config.json through
+  `config.set`, which validates and saves; the window applies font,
+  scrollback and theme once the daemon has accepted them.
+  `tests/test_gui_rs.py` drives it under Xvfb.
+
 Optional add-ons that are not part of the daemon live in `extensions/`
 (for example `extensions/feeds`, calendar and email feeds).
 
@@ -227,6 +275,7 @@ src/core/           daemon library (files listed in the diagram above)
 src/cli/main.c      CLI and `lmux daemon` entry point
 src/browser.c       daemon-side browser command stub (rendering is in the GUI)
 gui/                Python GTK3 GUI (gui/gtk4/: experimental GTK4 port)
+gui-rs/             the new GUI in Rust: client/ (daemon protocol), app/ (GTK4)
 extensions/         optional add-ons, not installed by default
 web/                standalone web dashboard (`lmux web`)
 tests/              C unit tests (test_*.c), Python integration suite

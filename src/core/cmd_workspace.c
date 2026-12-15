@@ -76,14 +76,15 @@ int cmd_workspace_list(lmux_cmd_ctx *c) {
              * first), which the sidebar shows over the notification flags. */
             RESULT_APPENDF(
                 "{\"id\":%u,\"title\":\"%s\",\"cwd\":\"%s\",\"git_branch\":\"%s\","
-                "\"unread\":%s,\"waiting\":%s,\"last_notify\":\"%s\",",
+                "\"unread\":%s,\"waiting\":%s,\"last_notify\":\"%s\",\"ports\":[%s],",
                 ws->id,
                 json_escape_str(_te, sizeof _te, ws->title),
                 json_escape_str(_ce, sizeof _ce, ws->cwd),
                 json_escape_str(_be, sizeof _be, ws->git_branch),
                 ws->unread ? "true" : "false",
                 ws->waiting ? "true" : "false",
-                json_escape_str(_le, sizeof _le, ws->last_notify));
+                json_escape_str(_le, sizeof _le, ws->last_notify),
+                ws->ports);
             int counts[LMUX_AGENT__COUNT];
             lmux_pane *ap = workspace_agent_headline(ws, counts);
             if (ap) {

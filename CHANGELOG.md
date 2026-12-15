@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agents in lmux could not see the user's projects, and `lmux agent-hooks`
   could not reach the agents' configs. The Flatpak now has
   `--filesystem=home`.
+- `workspace.refresh` set every listening port on the machine as the
+  workspace's ports. Ports are now found per workspace.
 - Every workspace showed the same directory and branch (the GUI's or the
   daemon's). A workspace now reports where its focused pane actually is
   and the branch checked out there (worktrees included), updated within a
@@ -126,6 +128,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- The new GUI, in Rust (`gui-rs/`, gtk4-rs + libadwaita + vte4), first
+  slice: `lmux-gtk` lists workspaces with their agent state and renders the
+  selected workspace's pane, attached to the daemon's terminal, updating
+  from the event stream. `lmux-client` is the daemon protocol as a Rust
+  library. CI builds, lints and tests it. The GTK3 GUI is unchanged.
+- `lmux-gtk` shows each workspace's tabs and splits, one terminal per
+  pane, and follows changes made elsewhere (CLI, agents). Ctrl+Shift+E/D
+  split, X closes a pane, T/W open and close tabs, N adds a workspace and
+  the arrows move focus, also while a terminal has the keyboard (the GTK3
+  GUI's palette key lost to VTE). Task workspaces get a badge.
+- `lmux-gtk`: Ctrl+Shift+U goes to the next agent waiting on you (blocked
+  or failed, longest waiting first), across workspaces and tabs; a header
+  button shows how many there are. Ctrl+Shift+Z zooms the focused pane.
+  Ctrl+K (or Ctrl+Shift+P) opens a command palette with fuzzy ranking over
+  every action and workspace. After a split made elsewhere, the focused
+  terminal keeps the keyboard (the first keys typed used to be lost).
+- `lmux-gtk`: Ctrl+Shift+G shows what a task changed against its base
+  branch (uncommitted and untracked files included): changed files with
+  their line counts, and each file's diff in colour. Other workspaces show
+  their uncommitted changes. Task cards in the sidebar show +/- totals.
+- `lmux-gtk`: settings (Ctrl+, or the gear): theme, terminal font,
+  scrollback, session saving and the shell for new panes. They are the
+  daemon's config.json, changed through `config.set`; a value the daemon
+  refuses is reported and not applied. The font is applied at start.
+- `lmux-gtk` palette: the search box keeps the keyboard. Before, the
+  dialog could move focus to the first row, so Enter ran that row whatever
+  was typed. Closing any dialog gives the keyboard back to the terminal.
+- `lmux task status [NAME]`: branch, ahead/behind, changes, agent state,
+  listening ports, and the branch's PR with its review and checks (via
+  `gh`). `task list` shows ports, and `task list --pr` the PRs.
+- Each workspace reports the TCP ports its own processes listen on
+  (`ports` in `workspace.list` and on tasks), e.g. a dev server started in
+  one of its panes.
+- Reviewing a task: `lmux task diff` (changes since its base, uncommitted
+  included; `--stat`, `--pane`), `task commit -m`, `task push`, `task pr`
+  (push, then `gh pr create`; refuses uncommitted work) and `task open`.
+  Inside a task's worktree the task name can be left out.
 - `lmux task`: run several agents on one repository without collisions.
   `lmux task new "fix the login redirect" --agent claude` creates branch
   `lmux/<name>` and a worktree outside the repository
