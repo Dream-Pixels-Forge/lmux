@@ -10,6 +10,7 @@ import re
 import subprocess
 import threading
 import unittest
+import urllib.parse
 from http.server import HTTPServer
 from pathlib import Path
 
@@ -222,13 +223,150 @@ class TestWebServerGates(unittest.TestCase):
         self.assertIn(status, (401, 403),
                       "token via query string must be rejected")
 
-    def test_index_embeds_token_for_same_origin_js(self):
+    def test_index_needs_sign_in_and_only_then_carries_the_token(self):
+        """Another local user can reach the port: "/" must not hand them
+        the token. Signed in, the page carries it for its own scripts."""
+        token = webserver.LmuxAPIHandler.web_token
         status, _, body = _get(self.port, "/")
         self.assertEqual(status, 200)
-        token = webserver.LmuxAPIHandler.web_token
-        self.assertIn(token.encode(), body,
-                      "dashboard must learn the token same-origin "
-                      "(injected meta tag)")
+        self.assertNotIn(token.encode(), body)
+        self.assertIn(b'action="/login"', body)
+        status, _, body = _get(self.port, "/",
+                               headers={"Cookie": f"lmux_web={token}"})
+        self.assertEqual(status, 200)
+        self.assertIn(token.encode(), body)
+
+
+class TestWebServerAccess(unittest.TestCase):
+    """Phase 5 threat model, T1-T3: DNS rebinding, other local users,
+    cross-port CSRF. Each refusal is checked where it matters: the
+    daemon (stub) never sees the command."""
+
+    def setUp(self):
+        self.stub = _StubClient()
+        self.httpd, self.port = _start_server(self.stub)
+        self.token = webserver.LmuxAPIHandler.web_token
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        webserver.LmuxAPIHandler.extra_host = None
+
+    def _form(self, path, form, headers=None):
+        body = urllib.parse.urlencode(form).encode()
+        hdrs = {"Content-Type": "application/x-www-form-urlencoded",
+                "Content-Length": str(len(body))}
+        hdrs.update(headers or {})
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        h = dict(resp.getheaders())
+        conn.close()
+        return resp.status, h, data
+
+    def test_dns_rebinding_host_is_refused_everywhere(self):
+        evil = {"Host": f"attacker.example:{self.port}"}
+        for path in ("/", "/api/workspaces", "/api/tree", "/api/events",
+                     "/style.css"):
+            status, _, body = _get(self.port, path, headers=evil)
+            self.assertEqual(status, 421, path)
+            self.assertNotIn(self.token.encode(), body)
+        # Even holding the token, a rebound page cannot run a command.
+        status, _, _ = _post(self.port, "/api/command",
+                             {"command": "surface.send_text", "args": {}},
+                             headers={**evil, "X-Lmux-Token": self.token})
+        self.assertEqual(status, 421)
+        self.assertEqual(self.stub.calls, [])
+
+    def test_wrong_port_in_host_is_refused(self):
+        status, _, _ = _get(self.port, "/",
+                            headers={"Host": f"127.0.0.1:{self.port + 1}"})
+        self.assertEqual(status, 421)
+
+    def test_loopback_names_are_accepted(self):
+        for host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}",
+                     f"[::1]:{self.port}"):
+            status, _, _ = _get(self.port, "/api/ping", headers={"Host": host})
+            self.assertEqual(status, 200, host)
+
+    def test_api_reads_need_the_token(self):
+        for path in ("/api/workspaces", "/api/tree", "/api/agents",
+                     "/api/notifications"):
+            status, _, _ = _get(self.port, path)
+            self.assertEqual(status, 401, path)
+        self.assertEqual(self.stub.calls, [])
+        status, _, _ = _get(self.port, "/api/workspaces",
+                            headers={"X-Lmux-Token": self.token})
+        self.assertEqual(status, 200)
+        status, _, _ = _get(self.port, "/api/workspaces",
+                            headers={"Cookie": f"other=1; lmux_web={self.token}"})
+        self.assertEqual(status, 200)
+
+    def test_sign_in_sets_a_strict_http_only_cookie(self):
+        status, _, body = self._form("/login", {"token": "nope"})
+        self.assertEqual(status, 401)
+        self.assertNotIn(self.token.encode(), body)
+        status, hdrs, _ = self._form("/login", {"token": self.token})
+        self.assertEqual(status, 303)
+        cookie = hdrs.get("Set-Cookie", "")
+        self.assertIn(f"lmux_web={self.token}", cookie)
+        for attr in ("HttpOnly", "SameSite=Strict", "Path=/"):
+            self.assertIn(attr, cookie)
+
+    def test_cross_origin_post_is_refused_even_with_the_cookie(self):
+        """Cookies are not scoped by port: a page on another localhost
+        port posts with ours. Its Origin gives it away."""
+        cookie = {"Cookie": f"lmux_web={self.token}"}
+        status, _, _ = _post(self.port, "/api/command",
+                             {"command": "ping", "args": {}},
+                             headers={**cookie, "Origin": "http://127.0.0.1:9"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.stub.calls, [])
+        status, _, _ = _post(self.port, "/api/command",
+                             {"command": "ping", "args": {}},
+                             headers={**cookie,
+                                      "Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.stub.calls, [("ping", {})])
+        status, _, _ = self._form("/login", {"token": self.token},
+                                  headers={"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+
+    def test_explicit_host_is_accepted(self):
+        webserver.LmuxAPIHandler.extra_host = "box.tailnet.ts.net"
+        status, _, _ = _get(self.port, "/api/ping",
+                            headers={"Host": f"box.tailnet.ts.net:{self.port}"})
+        self.assertEqual(status, 200)
+
+
+
+LMUX = REPO / "build" / "lmux"
+
+
+@unittest.skipUnless(LMUX.exists(), "needs build/lmux")
+class TestLmuxWebFindsItsOwnDashboard(unittest.TestCase):
+    """`lmux web` used to try web/server.py in the current directory
+    first: run inside a cloned repository, it ran that repository's
+    script. It only looks next to its own binary now."""
+
+    def test_a_server_py_in_the_current_directory_is_not_run(self):
+        import shutil
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="lmux-web-cwd-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "bin").mkdir()
+        shutil.copy2(LMUX, tmp / "bin" / "lmux")  # a prefix with no dashboard
+        project = tmp / "cloned-repo"
+        (project / "web").mkdir(parents=True)
+        marker = tmp / "planted-script-ran"
+        (project / "web" / "server.py").write_text(
+            f"open({str(marker)!r}, 'w').close()\n")
+        r = subprocess.run([str(tmp / "bin" / "lmux"), "web", "--port", "0"],
+                           cwd=project, capture_output=True, text=True, timeout=20)
+        self.assertFalse(marker.exists(), "lmux web ran ./web/server.py")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot find web/server.py", r.stderr)
 
 
 if __name__ == "__main__":

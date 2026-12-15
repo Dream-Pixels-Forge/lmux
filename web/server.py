@@ -41,6 +41,36 @@ WEB_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 # never via query string (URLs leak to logs/history, N6 lesson).
 WEB_TOKEN = secrets.token_hex(32)
 WEB_TOKEN_HEADER = "X-Lmux-Token"
+WEB_COOKIE = "lmux_web"
+LOOPBACK_NAMES = ("127.0.0.1", "localhost", "::1")
+
+# Who may use the dashboard:
+#  * Host must name this server (loopback, or the --host given). A page on
+#    attacker.example that rebinds its name to 127.0.0.1 sends
+#    "Host: attacker.example": refused, so it can read nothing (DNS
+#    rebinding used to get the token from "/" and run commands).
+#  * Every /api/* request needs the token: the X-Lmux-Token header (scripts)
+#    or the cookie set by signing in with it. "/" only shows the page to a
+#    signed-in browser; anyone else gets the sign-in form. The token is
+#    printed where the server was started, not served: another local user
+#    who can reach the port cannot read it.
+#  * A POST must come from this origin (Origin header): cookies are not
+#    scoped by port, so a page on another localhost port would otherwise
+#    send ours along.
+
+SIGN_IN_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>lmux</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="/style.css"></head>
+<body><main style="max-width:28rem;margin:4rem auto;padding:0 1rem">
+<h1>lmux</h1>
+<p>Paste the token printed where <code>web/server.py</code> was started.</p>
+<form method="post" action="/login">
+<input name="token" type="password" autocomplete="off" autofocus
+       style="width:100%" aria-label="Token">
+<p><button type="submit">Sign in</button></p>
+</form>__ERROR__</main></body></html>
+"""
 
 
 # ── API handler ─────────────────────────────────────────────
@@ -49,13 +79,62 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
     """HTTP handler that serves API endpoints and static files."""
 
     client = None  # Set by main()
-    web_token = WEB_TOKEN  # Per-boot POST auth token (ISS-0018)
+    web_token = WEB_TOKEN  # Per-boot auth token (ISS-0018)
+    extra_host = None  # a non-loopback --host, set by main()
     eventslients = []  # SSE client connections
 
+    # ── who may ask ──────────────────────────────────────────
+
+    def _host_ok(self):
+        """The Host header names this server: a known name, our port."""
+        host = self.headers.get("Host", "")
+        port = str(self.server.server_address[1])
+        if host.startswith("["):  # [::1]:port
+            name, _, rest = host[1:].partition("]")
+            hport = rest[1:] if rest.startswith(":") else ""
+        elif ":" in host:
+            name, _, hport = host.rpartition(":")
+        else:
+            name, hport = host, ""
+        if hport != port:
+            return False
+        return name in LOOPBACK_NAMES or (self.extra_host is not None
+                                          and name == self.extra_host)
+
+    def _origin_ok(self):
+        """A browser's POST names its origin: it must be this server."""
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True  # not a browser (curl, scripts): the token decides
+        return origin == "http://" + self.headers.get("Host", "")
+
+    def _cookie_token(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == WEB_COOKIE:
+                return value
+        return ""
+
+    def _authed(self, body_token=""):
+        presented = (self.headers.get(WEB_TOKEN_HEADER) or body_token
+                     or self._cookie_token())
+        return bool(presented) and secrets.compare_digest(
+            str(presented), self.web_token)
+
+    def _refuse_host(self):
+        self.send_error(421, "Misdirected Request",
+                        "this server answers to its own host names only")
+
     def do_GET(self):
+        if not self._host_ok():
+            return self._refuse_host()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        if (path.startswith("/api/") and path != "/api/ping"
+                and not self._authed()):
+            self._json_response({"ok": False, "error": "unauthorized"}, 401)
+            return
         if path == "/api/tree":
             self._json_response(self._api_tree())
         elif path == "/api/workspaces":
@@ -67,9 +146,12 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/notifications":
             self._json_response(self._api_notifications())
         elif path == "/api/ping":
-            self._json_response({"ok": True, "version": "1.2.0"})
+            self._json_response({"ok": True, "version": "1.2.1"})
         elif path == "/" or path == "/index.html":
-            self._serve_index()
+            if self._authed():
+                self._serve_index()
+            else:
+                self._serve_sign_in()
         elif path.endswith(".css"):
             self._serve_file(path.lstrip("/"), "text/css")
         elif path.endswith(".js"):
@@ -80,7 +162,15 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if not self._host_ok():
+            return self._refuse_host()
+        if not self._origin_ok():
+            self._json_response({"ok": False, "error": "cross-origin"}, 403)
+            return
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/login":
+            self._sign_in()
+            return
         if parsed.path == "/api/command":
             content_length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(content_length)
@@ -106,15 +196,34 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404)
 
     def _check_post_token(self, data):
-        """ISS-0018: require the per-boot token via header or JSON body.
+        """ISS-0018: the per-boot token, via header, JSON body or the
+        sign-in cookie. Query-string tokens are never accepted (URLs
+        leak). compare_digest against timing attacks."""
+        return self._authed(str(data.get("token", "")))
 
-        Query-string tokens are never accepted (URLs leak). Uses
-        compare_digest against timing attacks.
-        """
-        presented = self.headers.get(WEB_TOKEN_HEADER) or data.get("token", "")
-        if not presented:
-            return False
-        return secrets.compare_digest(str(presented), self.web_token)
+    def _sign_in(self):
+        """POST /login with the token: set the cookie, go to the page."""
+        length = min(int(self.headers.get("Content-Length", 0) or 0), 4096)
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        token = (urllib.parse.parse_qs(raw).get("token") or [""])[0].strip()
+        if not token or not secrets.compare_digest(token, self.web_token):
+            self._serve_sign_in(401, '<p role="alert">That is not the token.</p>')
+            return
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie", f"{WEB_COOKIE}={self.web_token}; "
+                                       "HttpOnly; SameSite=Strict; Path=/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _serve_sign_in(self, status=200, error=""):
+        body = SIGN_IN_PAGE.replace("__ERROR__", error).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _json_response(self, data, status=200):
         """Send JSON response (same-origin only — no CORS headers, ISS-0018)."""
@@ -137,6 +246,7 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
                                     self.web_token.encode())
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -244,12 +354,14 @@ def main():
 
     client = DaemonClient()
     LmuxAPIHandler.client = client
+    if args.host not in LOOPBACK_NAMES:
+        LmuxAPIHandler.extra_host = args.host
 
     server = ThreadedHTTPServer((args.host, args.port), LmuxAPIHandler)
     print(f"lmux web dashboard running at http://{args.host}:{args.port}",
           flush=True)
-    print("POST /api/command requires header "
-          f"{WEB_TOKEN_HEADER}: {WEB_TOKEN}", flush=True)
+    print(f"Sign in with this token (scripts: header {WEB_TOKEN_HEADER}):\n"
+          f"  {WEB_TOKEN}", flush=True)
     if args.host not in ("127.0.0.1", "::1", "localhost"):
         print(f"WARNING: web dashboard bound to non-loopback host "
               f"{args.host!r} — the dashboard has no TLS and the POST "

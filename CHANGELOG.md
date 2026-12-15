@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-15
+
+A security release: 1.2.0 with the web dashboard fix only.
+
+### Security
+
+- The web dashboard (`lmux web`, `web/server.py`) could be driven by any
+  web page you visited while it ran, and by any other user on the machine.
+  It answered every Host name, so a page could rebind its own name to
+  127.0.0.1 (DNS rebinding), load the dashboard, read the command token
+  out of it, and run commands in your terminals. Its read API needed no
+  token at all. Now: requests must name this server in Host (loopback, or
+  the `--host` given); `/api/*` needs the token (header, or the cookie set
+  by signing in with it); the page is only served after signing in, and
+  the token is printed where the server started instead of being served;
+  a browser POST must come from this origin. Only users who ran
+  `lmux web` were exposed.
+- `lmux web` looked for `web/server.py` in the current directory first, so
+  running it inside a cloned repository ran that repository's script. It
+  now only uses the dashboard next to its own binary or in
+  /usr/share/lmux.
+
+### Fixed
+
+- `lmux web --port N` ignored N and always used 8080.
+
 ## [1.2.0] - 2026-10-13
 
 ### Changed

@@ -80,6 +80,13 @@ jobs:
       - name: Run Python integration suite
         run: python3 tests/test_integration.py
 
+      # The web dashboard and SSH gates (DNS rebinding, sign-in, CSRF,
+      # traversal, XSS, host keys).
+      - name: Run security gate tests
+        run: |
+          python3 tests/test_web_gates.py
+          python3 tests/test_ssh_gates.py
+
   sanitizers:
     runs-on: ubuntu-latest
     steps:
