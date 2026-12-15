@@ -12,6 +12,11 @@
 Only the latest release receives security updates. Users on older versions
 should upgrade.
 
+## Threat model
+
+Local use: the daemon's socket admits only its own user (`SO_PEERCRED`).
+Remote and mobile access (Phase 5): see [THREAT-MODEL.md](THREAT-MODEL.md).
+
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in lmux, please report it
