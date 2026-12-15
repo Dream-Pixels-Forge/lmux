@@ -352,12 +352,11 @@ void lmux_app_wait(lmux_app *a, int timeout_ms) {
             lmux_surface *surf = ws->surfaces.items[s];
             for (size_t i = 0; i < surf->panes.len && n + 2 <= LMUX_WAIT_MAX_FDS; i++) {
                 lmux_pane *p = surf->panes.items[i];
-                bool backlog = p->view_fd >= 0 && p->vpend_len;
-                if (p->pty_fd >= 0 && !p->pty_eof && !backlog)
+                if (p->pty_fd >= 0 && !p->pty_eof && !lmux_pane_views_backlogged(p))
                     pfds[n++] = (struct pollfd){.fd = p->pty_fd, .events = POLLIN};
-                if (p->view_fd >= 0)
-                    pfds[n++] = (struct pollfd){.fd = p->view_fd,
-                        .events = (short)(POLLIN | (backlog ? POLLOUT : 0))};
+                for (int v = 0; v < p->nviews && n + 1 <= LMUX_WAIT_MAX_FDS; v++)
+                    pfds[n++] = (struct pollfd){.fd = p->views[v].fd,
+                        .events = (short)(POLLIN | (p->views[v].pend_len ? POLLOUT : 0))};
             }
         }
     }

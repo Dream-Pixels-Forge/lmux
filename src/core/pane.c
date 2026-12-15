@@ -9,6 +9,7 @@
 static char **pane_child_env(const lmux_pane *p);
 static void pane_child_env_free(char **envp);
 static void pane_view_close(lmux_pane *p);
+static void pane_view_drop(lmux_pane *p, int i);
 static void pane_view_flush(lmux_pane *p);
 static void pane_view_write(lmux_pane *p, const char *d, size_t n);
 static void pane_announce_exit(lmux_pane *p);
@@ -133,7 +134,7 @@ lmux_pane *pane_new(lmux_workspace *ws, lmux_surface *s,
     p->child_pid = 0;
     p->pty_cols = 80;  /* default PTY width */
     p->pty_rows = 24;  /* default PTY height */
-    p->view_fd  = -1;
+    p->nviews   = 0;
     return p;
 }
 
@@ -340,58 +341,89 @@ static void pane_child_env_free(char **envp) {
     free(envp);
 }
 
+/* Detach view i (its client went away, or it was replaced). The last view
+ * moves into its slot, so callers walking the views go backwards. */
+static void pane_view_drop(lmux_pane *p, int i) {
+    if (!p || i < 0 || i >= p->nviews) return;
+    if (p->views[i].fd >= 0) close(p->views[i].fd);
+    free(p->views[i].pend);
+    p->views[i] = p->views[p->nviews - 1];
+    p->nviews--;
+}
+
+/* Detach every view (the pane is going away). */
 static void pane_view_close(lmux_pane *p) {
     if (!p) return;
-    if (p->view_fd >= 0) {
-        close(p->view_fd);
-        p->view_fd = -1;
-    }
-    free(p->vpend);
-    p->vpend = NULL;
-    p->vpend_len = 0;
+    while (p->nviews > 0) pane_view_drop(p, p->nviews - 1);
 }
 
-/* Push pending output to the view; drop the view if its master is gone. */
+/* True when every view has output it has not accepted yet: only then does
+ * the daemon stop reading the pane. One slow view (a phone on a bad
+ * network) must not hold up the others; its own queue is bounded and
+ * drops its oldest output instead. */
+static bool pane_views_backlogged(const lmux_pane *p) {
+    if (p->nviews == 0) return false;
+    for (int i = 0; i < p->nviews; i++)
+        if (p->views[i].pend_len == 0) return false;
+    return true;
+}
+
+bool lmux_pane_views_backlogged(const lmux_pane *p) {
+    return p && pane_views_backlogged(p);
+}
+
+/* Push pending output to the views; drop a view whose master is gone. */
 static void pane_view_flush(lmux_pane *p) {
-    if (p->view_fd < 0 || !p->vpend_len) return;
-    ssize_t w = write(p->view_fd, p->vpend, p->vpend_len);
-    if (w < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-            pane_view_close(p);
-        return;
+    for (int i = p->nviews - 1; i >= 0; i--) {
+        lmux_pane_view *v = &p->views[i];
+        if (!v->pend_len) continue;
+        ssize_t w = write(v->fd, v->pend, v->pend_len);
+        if (w < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                pane_view_drop(p, i);
+            continue;
+        }
+        memmove(v->pend, v->pend + w, v->pend_len - (size_t)w);
+        v->pend_len -= (size_t)w;
     }
-    memmove(p->vpend, p->vpend + w, p->vpend_len - (size_t)w);
-    p->vpend_len -= (size_t)w;
 }
 
-/* Forward output to the view without ever blocking the daemon: whatever
- * the view does not accept now is queued (bounded; oldest dropped). */
-static void pane_view_write(lmux_pane *p, const char *d, size_t n) {
-    if (p->view_fd < 0 || !n) return;
-    if (p->vpend_len == 0) {
-        ssize_t w = write(p->view_fd, d, n);
+/* Forward output to view i without ever blocking the daemon: whatever the
+ * view does not accept now is queued (bounded; oldest dropped). Returns
+ * false when the view was dropped. */
+static bool pane_view_write_one(lmux_pane *p, int i, const char *d, size_t n) {
+    lmux_pane_view *v = &p->views[i];
+    if (!n) return true;
+    if (v->pend_len == 0) {
+        ssize_t w = write(v->fd, d, n);
         if (w < 0) {
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                pane_view_close(p);
-                return;
+                pane_view_drop(p, i);
+                return false;
             }
             w = 0;
         }
         d += w;
         n -= (size_t)w;
-        if (!n) return;
+        if (!n) return true;
     }
     if (n > LMUX_VIEW_PEND_MAX) { d += n - LMUX_VIEW_PEND_MAX; n = LMUX_VIEW_PEND_MAX; }
-    if (p->vpend_len + n > LMUX_VIEW_PEND_MAX) {
-        size_t drop = p->vpend_len + n - LMUX_VIEW_PEND_MAX;
-        memmove(p->vpend, p->vpend + drop, p->vpend_len - drop);
-        p->vpend_len -= drop;
+    if (v->pend_len + n > LMUX_VIEW_PEND_MAX) {
+        size_t drop = v->pend_len + n - LMUX_VIEW_PEND_MAX;
+        memmove(v->pend, v->pend + drop, v->pend_len - drop);
+        v->pend_len -= drop;
     }
-    char *nb = realloc(p->vpend, p->vpend_len + n);
-    if (!nb) return;
-    p->vpend = nb;
-    memcpy(nb + p->vpend_len, d, n);
-    p->vpend_len += n;
+    char *nb = realloc(v->pend, v->pend_len + n);
+    if (!nb) return true;
+    v->pend = nb;
+    memcpy(nb + v->pend_len, d, n);
+    v->pend_len += n;
+    return true;
+}
+
+static void pane_view_write(lmux_pane *p, const char *d, size_t n) {
+    for (int i = p->nviews - 1; i >= 0; i--)
+        pane_view_write_one(p, i, d, n);
 }
 
 static void pane_announce_exit(lmux_pane *p) {
@@ -411,7 +443,7 @@ static void pane_announce_exit(lmux_pane *p) {
 void pane_pump_output(lmux_pane *p, size_t max) {
     if (!p || p->pty_fd < 0 || p->pty_eof) return;
     pane_view_flush(p);
-    if (p->view_fd >= 0 && p->vpend_len) return;   /* view backpressure */
+    if (pane_views_backlogged(p)) return;   /* every view is behind */
     char chunk[4096];
     int flags = fcntl(p->pty_fd, F_GETFL, 0);
     fcntl(p->pty_fd, F_SETFL, flags | O_NONBLOCK);
@@ -426,7 +458,7 @@ void pane_pump_output(lmux_pane *p, size_t max) {
         pane_view_write(p, chunk, (size_t)r);
         total += (size_t)r;
         if (max && total >= max) break;
-        if (p->view_fd >= 0 && p->vpend_len) break;
+        if (pane_views_backlogged(p)) break;
     }
     bool eof = (r == 0) || (r < 0 && errno == EIO);
     fcntl(p->pty_fd, F_SETFL, flags);
@@ -453,32 +485,42 @@ static void pane_write_all(int fd, const char *d, size_t n) {
 /* Bytes typed in the view go to the real pty; a size the view's master was
  * given (VTE does this on allocation) is applied to the real pty. */
 void pane_view_pump_input(lmux_pane *p) {
-    if (!p || p->view_fd < 0) return;
+    if (!p) return;
     char buf[4096];
-    for (;;) {
-        ssize_t r = read(p->view_fd, buf, sizeof buf);
-        if (r > 0) {
-            if (p->pty_fd >= 0 && !p->pty_eof) pane_write_all(p->pty_fd, buf, (size_t)r);
-            pane_agent_note_input(p);
+    for (int i = p->nviews - 1; i >= 0; i--) {
+        lmux_pane_view *v = &p->views[i];
+        bool gone = false;
+        for (;;) {
+            ssize_t r = read(v->fd, buf, sizeof buf);
+            if (r > 0) {
+                if (p->pty_fd >= 0 && !p->pty_eof) pane_write_all(p->pty_fd, buf, (size_t)r);
+                pane_agent_note_input(p);
+                continue;
+            }
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+            gone = true;   /* EOF/EIO: the client closed its master */
+            break;
+        }
+        if (gone) {
+            pane_view_drop(p, i);
             continue;
         }
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
-        pane_view_close(p);   /* EOF/EIO: the GUI closed its master */
-        return;
-    }
-    struct winsize w;
-    if (ioctl(p->view_fd, TIOCGWINSZ, &w) == 0 && w.ws_col && w.ws_row &&
-        (w.ws_col != p->view_cols || w.ws_row != p->view_rows)) {
-        p->view_cols = w.ws_col;
-        p->view_rows = w.ws_row;
-        lmux_pane_pty_set_size(p, w.ws_col, w.ws_row);
+        /* The size a view changed to last wins (tmux's "latest"). */
+        struct winsize w;
+        if (ioctl(v->fd, TIOCGWINSZ, &w) == 0 && w.ws_col && w.ws_row &&
+            (w.ws_col != v->cols || w.ws_row != v->rows)) {
+            v->cols = w.ws_col;
+            v->rows = w.ws_row;
+            lmux_pane_pty_set_size(p, w.ws_col, w.ws_row);
+        }
     }
 }
 
-/* Attach a fresh view to the pane: open a raw pty pair, keep the slave,
- * return the master for the caller to hand to the client. Any previous view
- * is detached. The scrollback is replayed so the view starts with what the
- * pane already printed. Returns the master fd or -1. */
+/* Attach another view to the pane: open a raw pty pair, keep the slave,
+ * return the master for the caller to hand to the client. Views already
+ * attached stay; when LMUX_PANE_MAX_VIEWS are, the oldest is replaced. The
+ * scrollback is replayed to the new view so it starts with what the pane
+ * already printed. Returns the master fd or -1. */
 static int pane_view_attach(lmux_pane *p) {
     if (!p) return -1;
     if (p->pty_fd < 0 && !p->pane_died && pane_spawn_pty(p) != 0) return -1;
@@ -497,11 +539,19 @@ static int pane_view_attach(lmux_pane *p) {
     fcntl(m, F_SETFD, FD_CLOEXEC);
     fcntl(sl, F_SETFD, FD_CLOEXEC);
     fcntl(sl, F_SETFL, fcntl(sl, F_GETFL, 0) | O_NONBLOCK);
-    pane_view_close(p);
-    p->view_fd = sl;
-    p->view_cols = wsz.ws_col;
-    p->view_rows = wsz.ws_row;
-    if (p->sb && p->sb_len) pane_view_write(p, p->sb, p->sb_len);
+    if (p->nviews == LMUX_PANE_MAX_VIEWS) {
+        /* Full: the oldest view goes (views are appended in attach order,
+         * and pane_view_drop moves the last into the freed slot, so keep
+         * that order by shifting instead). */
+        if (p->views[0].fd >= 0) close(p->views[0].fd);
+        free(p->views[0].pend);
+        memmove(&p->views[0], &p->views[1], sizeof p->views[0] * (LMUX_PANE_MAX_VIEWS - 1));
+        p->nviews--;
+    }
+    int i = p->nviews++;
+    p->views[i] = (lmux_pane_view){.fd = sl, .pend = NULL, .pend_len = 0,
+                                   .cols = wsz.ws_col, .rows = wsz.ws_row};
+    if (p->sb && p->sb_len) pane_view_write_one(p, i, p->sb, p->sb_len);
     return m;
 }
 

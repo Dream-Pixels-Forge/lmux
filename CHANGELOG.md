@@ -148,6 +148,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- A pane can be viewed by several clients at once (up to 8): the desktop
+  GUI, `lmux-gtk --remote` from another machine, the web client. Output
+  goes to all of them and keys come from any; the size a view changed to
+  last applies. A new attach used to replace the previous view, so
+  opening a pane remotely cut it off on the desktop. A view that stops
+  reading no longer holds up the others.
 - `lmux-gtk --remote [user@]host`: the GUI here, the daemon on another
   machine, over an SSH tunnel to its Unix socket (no lmux network port;
   SSH authenticates). The daemon is started there if needed. Losing the
