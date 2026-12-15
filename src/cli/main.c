@@ -1832,7 +1832,13 @@ int main(int argc, char **argv) {
     }
     /* Web dashboard mode: start Python HTTP server. */
     if (strcmp(command, "web") == 0) {
+        /* Find the dashboard next to this binary: installed
+         * (<prefix>/bin/lmux -> <prefix>/share/lmux/web) or in the source
+         * tree (build/lmux -> web/). Never relative to the current
+         * directory: `lmux web` run inside a cloned repository would run
+         * that repository's web/server.py. */
         const char *script = NULL;
+        static char script_path[2048];
         char path_buf[1024];
         ssize_t len = readlink("/proc/self/exe", path_buf, sizeof(path_buf) - 1);
         if (len > 0) {
@@ -1840,22 +1846,23 @@ int main(int argc, char **argv) {
             char *slash = strrchr(path_buf, '/');
             if (slash) {
                 *slash = '\0';
-                static char script_path[2048];
-                int written = snprintf(script_path, sizeof(script_path), "%s/../share/lmux/web/server.py", path_buf);
-                if (written > 0 && (size_t)written < sizeof(script_path)) {
-                    if (access(script_path, F_OK) == 0) script = script_path;
+                const char *rel[] = {"../share/lmux/web/server.py", "../web/server.py"};
+                for (size_t i = 0; i < sizeof rel / sizeof rel[0] && !script; i++) {
+                    int written = snprintf(script_path, sizeof(script_path), "%s/%s",
+                                           path_buf, rel[i]);
+                    if (written > 0 && (size_t)written < sizeof(script_path) &&
+                        access(script_path, F_OK) == 0)
+                        script = script_path;
                 }
             }
         }
-        if (!script) {
-            const char *candidates[] = {"web/server.py", "../web/server.py", "/usr/share/lmux/web/server.py", NULL};
-            for (int i = 0; candidates[i]; i++) {
-                if (access(candidates[i], F_OK) == 0) { script = candidates[i]; break; }
-            }
-        }
+        if (!script && access("/usr/share/lmux/web/server.py", F_OK) == 0)
+            script = "/usr/share/lmux/web/server.py";
         if (!script) { fprintf(stderr, "lmux: cannot find web/server.py\n"); return 1; }
         int port = 8080;
-        for (int i = 2; i < argc; i++) {
+        /* argv[0] is the command here (the global options were consumed):
+         * this loop started at 2 and so never saw `--port N`. */
+        for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) { port = atoi(argv[i + 1]); break; }
         }
         char port_str[16];

@@ -159,6 +159,7 @@ modules:
           <url type="homepage">https://github.com/Dream-Pixels-Forge/lmux</url>
           <url type="bugtracker">https://github.com/Dream-Pixels-Forge/lmux/issues</url>
           <releases>
+            <release version="1.2.1" date="2026-12-15"/>
             <release version="1.2.0" date="2026-10-13"/>
           </releases>
           <content_rating type="oars-1.1"/>
