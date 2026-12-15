@@ -148,6 +148,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- `lmux-gtk --remote [user@]host`: the GUI here, the daemon on another
+  machine, over an SSH tunnel to its Unix socket (no lmux network port;
+  SSH authenticates). The daemon is started there if needed. Losing the
+  connection loses no agent: the window restarts the tunnel and
+  reattaches. Task diffs and change counts are not shown for a remote
+  workspace yet (they would run local git on the remote machine's paths).
+- `pane.attach` mode `stream`: the pane's terminal over the connection
+  itself, for clients that cannot receive an fd (a forwarded socket).
 - The new GUI, in Rust (`gui-rs/`, gtk4-rs + libadwaita + vte4), first
   slice: `lmux-gtk` lists workspaces with their agent state and renders the
   selected workspace's pane, attached to the daemon's terminal, updating

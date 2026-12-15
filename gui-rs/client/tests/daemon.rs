@@ -192,3 +192,42 @@ fn reads_and_changes_settings() {
     // The daemon refuses what it cannot honour.
     assert!(matches!(c.set_config("theme", "purple"), Err(Error::Daemon { .. })));
 }
+
+/// Read `f` until `needle` shows up (or 5 s pass); returns what was read.
+fn read_until(f: &mut std::fs::File, needle: &str) -> String {
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !String::from_utf8_lossy(&seen).contains(needle) {
+        let mut buf = [0u8; 4096];
+        match f.read(&mut buf) {
+            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+            _ => std::thread::sleep(Duration::from_millis(30)),
+        }
+    }
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+#[test]
+fn stream_attach_gives_the_same_pty_without_fd_passing() {
+    use std::io::Write;
+    let Some(d) = daemon("stream") else { return };
+    let c = d.client.clone().stream_attach(true);
+    let ws = c.request("workspace.create", json!({"title": "streamed"})).unwrap();
+    let id = ws["id"].as_u64().unwrap() as u32;
+    let pane = c.panes(id).unwrap()[0].id;
+    let (res, fd) = c.attach_pane(pane).unwrap();
+    assert_eq!(res["transport"], "stream");
+    assert_eq!(unsafe { libc::isatty(fd.as_raw_fd()) }, 1, "a local pty stands in");
+    // The terminal's size reaches the pane, as with a passed fd.
+    let w = libc::winsize { ws_row: 33, ws_col: 101, ws_xpixel: 0, ws_ypixel: 0 };
+    unsafe {
+        libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &w);
+        let fl = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+    let mut f = std::fs::File::from(fd);
+    std::thread::sleep(Duration::from_millis(400));
+    f.write_all(b"echo st-$((6*7)); stty size\n").unwrap();
+    let out = read_until(&mut f, "33 101");
+    assert!(out.contains("st-42") && out.contains("33 101"), "{out:?}");
+}

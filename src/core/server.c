@@ -33,6 +33,8 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/ioctl.h>
+#include <stdint.h>
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <poll.h>
@@ -229,11 +231,136 @@ static bool request_is_pane_attach(const char *line) {
            strcmp(cmd, "pane.attach") == 0;
 }
 
+/* pane.attach {pane_id, mode:"stream"}: for a client that cannot receive
+ * an fd, such as one at the far end of an SSH-forwarded socket (Phase 5,
+ * THREAT-MODEL.md T13). The connection itself carries the view: after
+ * the JSON reply line, the daemon writes the pane's output as raw bytes,
+ * and reads frames from the client:
+ *   'D' u32 len (big-endian) <len bytes>   keys for the pane (len <= 64 KiB)
+ *   'R' u16 cols u16 rows (big-endian)     the client's terminal size
+ * Anything else ends the attach. It ends too when either side closes,
+ * when another view attaches to the pane, or when the daemon stops. */
+static bool request_wants_stream(const char *line) {
+    char mode[16] = {0};
+    const char *args = lmux_json_find_toplevel_key(line, "args", NULL);
+    return args && *args == '{' &&
+           lmux_json_extract_string(args, "mode", mode, sizeof mode) &&
+           strcmp(mode, "stream") == 0;
+}
+
+static int write_all_fd(int fd, const char *buf, size_t len, bool is_socket) {
+    while (len) {
+        ssize_t w = is_socket ? send(fd, buf, len, MSG_NOSIGNAL) : write(fd, buf, len);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pf = {.fd = fd, .events = POLLOUT};
+            if (poll(&pf, 1, 5000) <= 0) return -1; /* a stuck reader: give up */
+            continue;
+        }
+        if (w <= 0) return -1;
+        buf += w;
+        len -= (size_t)w;
+    }
+    return 0;
+}
+
+#define STREAM_MAX_FRAME 65536
+
+static void serve_pane_stream(lmux_app *app, int fd, int m) {
+    static const size_t cap = STREAM_MAX_FRAME + 5;
+    unsigned char *in = malloc(cap);
+    char out[16384];
+    size_t have = 0;
+    fcntl(m, F_SETFL, fcntl(m, F_GETFL, 0) | O_NONBLOCK);
+    while (in && lmux_app_is_running(app)) {
+        struct pollfd pf[2] = {{.fd = fd, .events = POLLIN}, {.fd = m, .events = POLLIN}};
+        int pr = poll(pf, 2, 250);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr < 0) break;
+        if (pf[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t r = read(m, out, sizeof out);
+            if (r > 0) {
+                if (write_all_fd(fd, out, (size_t)r, true) != 0) break;
+            } else if (r == 0 || (errno != EAGAIN && errno != EINTR)) {
+                break; /* the view was replaced or the pane is gone */
+            }
+        }
+        if (pf[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t r = recv(fd, in + have, cap - have, 0);
+            if (r == 0) break;
+            if (r < 0) {
+                if (errno == EAGAIN || errno == EINTR) continue;
+                break;
+            }
+            have += (size_t)r;
+            size_t at = 0;
+            bool bad = false;
+            while (have - at >= 5) {
+                unsigned char *f = in + at;
+                if (f[0] == 'D') {
+                    uint32_t len = ((uint32_t)f[1] << 24) | ((uint32_t)f[2] << 16) |
+                                   ((uint32_t)f[3] << 8) | f[4];
+                    if (len > STREAM_MAX_FRAME) { bad = true; break; }
+                    if (have - at < 5 + (size_t)len) break;
+                    if (len && write_all_fd(m, (const char *)f + 5, len, false) != 0) {
+                        bad = true;
+                        break;
+                    }
+                    at += 5 + len;
+                } else if (f[0] == 'R') {
+                    struct winsize w;
+                    memset(&w, 0, sizeof w);
+                    w.ws_col = (unsigned short)((f[1] << 8) | f[2]);
+                    w.ws_row = (unsigned short)((f[3] << 8) | f[4]);
+                    if (w.ws_col && w.ws_row) ioctl(m, TIOCSWINSZ, &w);
+                    at += 5;
+                } else {
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad) break;
+            memmove(in, in + at, have - at);
+            have -= at;
+        }
+    }
+    free(in);
+    close(m);   /* the daemon sees EOF on the view and detaches it */
+    shutdown(fd, SHUT_RDWR);
+    close(fd);
+}
+
 static void serve_pane_attach(lmux_app *app, int fd, const char *line) {
     int pty_fd = -1;
     char *response = lmux_pane_attach_json(app, line, &pty_fd);
     lmux_metrics_inc_requests(app);
     if (!response) {
+        if (pty_fd >= 0) close(pty_fd);
+        close(fd);
+        return;
+    }
+    if (request_wants_stream(line)) {
+        /* Same view, carried by this connection instead of an fd. */
+        const char *tag = "\"transport\":\"scm_rights\"";
+        char *t = strstr(response, tag);
+        size_t rlen = strlen(response);
+        char *reply = malloc(rlen + 16);
+        if (reply) {
+            if (t) {
+                size_t pre = (size_t)(t - response);
+                snprintf(reply, rlen + 16, "%.*s\"transport\":\"stream\"%s\n", (int)pre,
+                         response, t + strlen(tag));
+            } else {
+                snprintf(reply, rlen + 16, "%s\n", response);
+            }
+        }
+        bool ok = reply && write_all_fd(fd, reply, strlen(reply), true) == 0;
+        free(reply);
+        free(response);
+        if (ok && pty_fd >= 0) {
+            serve_pane_stream(app, fd, pty_fd);
+            return;
+        }
         if (pty_fd >= 0) close(pty_fd);
         close(fd);
         return;
