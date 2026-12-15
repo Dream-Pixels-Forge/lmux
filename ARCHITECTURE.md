@@ -281,7 +281,11 @@ are Python modules; only bundled ones load without approval.
   over the connection (`src/core/server.c`), and the client puts a local
   pty in front of it (`client/src/stream.rs`) so VTE sees a pty as usual.
   When the tunnel drops the agents keep running; the window restarts the
-  tunnel and reattaches. Paths a remote daemon reports are its machine's:
+  tunnel and reattaches. A pane takes several views at once (up to 8:
+  the desktop, a remote GUI, the web client): its output goes to all of
+  them, keys come from any, and the size a view changed to last applies.
+  The daemon stops reading a pane only when every view is behind; a slow
+  view's own queue is capped and drops its oldest output. Paths a remote daemon reports are its machine's:
   the diff view and task totals do not run local git on them. Threat
   model: THREAT-MODEL.md.
 

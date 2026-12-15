@@ -7403,21 +7403,59 @@ class TestDaemonOwnedTerminals(unittest.TestCase):
         finally:
             s.close()
 
-    def test_a_new_attach_takes_over_the_view(self):
+    def test_two_views_both_see_output_and_either_can_type(self):
+        """Phase 5: the desktop and a remote GUI (or the web client) on one
+        pane at once. A second attach used to replace the first."""
         ws = self._ws()
         pid = self._split(ws)["id"]
         _r1, first = self._stream(pid)
-        _r2, second = self._stream(pid)
+        _resp, fd = _pane_attach(self.sock, pid)  # an fd-passing view too
         try:
-            first.settimeout(5)
-            data = b"x"
-            while data:
-                data = first.recv(65536)  # the replaced view ends
-            self._keys(second, b"echo SECOND_$((40+2))\n")
-            self.assertIn(b"SECOND_42", self._until(second, b"SECOND_42"))
+            self._keys(first, b"echo FROM_FIRST_$((40+2))\n")
+            self.assertIn(b"FROM_FIRST_42", self._until(first, b"FROM_FIRST_42"))
+            self.assertIn(b"FROM_FIRST_42", _read_fd_until(fd, b"FROM_FIRST_42"))
+            os.write(fd, b"echo FROM_FD_$((40+2))\n")
+            self.assertIn(b"FROM_FD_42", _read_fd_until(fd, b"FROM_FD_42"))
+            self.assertIn(b"FROM_FD_42", self._until(first, b"FROM_FD_42"))
         finally:
             first.close()
-            second.close()
+            os.close(fd)
+
+    def test_a_view_that_never_reads_does_not_stall_the_others(self):
+        """A phone on a bad network: its queue is capped (oldest dropped);
+        the desktop's view keeps up."""
+        ws = self._ws()
+        pid = self._split(ws)["id"]
+        _resp, stuck = _pane_attach(self.sock, pid)  # never read
+        _r, live = self._stream(pid)
+        try:
+            # ~3 MB through the pane: far more than the stuck view's queue
+            # (1 MiB) and its pty buffer hold.
+            self._keys(live, b"head -c 3000000 /dev/zero | tr '\\0' x; echo; echo LIVE_$((40+2))\n")
+            self.assertIn(b"LIVE_42", self._until(live, b"LIVE_42", timeout=20))
+        finally:
+            live.close()
+            os.close(stuck)
+
+    def test_a_ninth_view_replaces_the_oldest(self):
+        ws = self._ws()
+        pid = self._split(ws)["id"]
+        views = [self._stream(pid)[1] for _ in range(8)]
+        oldest = views[0]
+        try:
+            _r, ninth = self._stream(pid)
+            views.append(ninth)
+            oldest.settimeout(5)
+            data = b"x"
+            while data:
+                data = oldest.recv(65536)  # the oldest view ends
+            self._keys(ninth, b"echo NINTH_$((40+2))\n")
+            self.assertIn(b"NINTH_42", self._until(ninth, b"NINTH_42"))
+            self.assertIn(b"NINTH_42", self._until(views[1], b"NINTH_42"),
+                          "the other views stay attached")
+        finally:
+            for v in views:
+                v.close()
 
     def test_attach_unknown_pane_fails_without_fd(self):
         resp, fd = _pane_attach(self.sock, 987654)

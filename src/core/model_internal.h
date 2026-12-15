@@ -125,6 +125,15 @@ typedef struct {
 
 /* ----- Pane ----- */
 
+/* One attached view of a pane (see lmux_pane.views). */
+#define LMUX_PANE_MAX_VIEWS 8
+typedef struct {
+    int            fd;        /* the view pty's slave (the client has the master) */
+    char          *pend;      /* output this view has not accepted yet */
+    size_t         pend_len;
+    unsigned short cols, rows; /* the size this view last had */
+} lmux_pane_view;
+
 struct lmux_pane {
     lmux_id       id;
     lmux_workspace *owner;
@@ -207,19 +216,18 @@ struct lmux_pane {
     /* Pane this one was split from (0 for a surface's first pane). Lets a
      * client rebuild the split tree from pane.list. */
     lmux_id       split_from;
-    /* Attached view (GUI). The daemon owns the real pty (pty_fd) and relays
-     * it through a second, raw-mode "view" pty: the GUI holds the view's
-     * master (passed over the socket with SCM_RIGHTS by pane.attach), the
-     * daemon holds its slave here. Output read from pty_fd goes to the
-     * scrollback AND to view_fd; bytes the GUI types arrive on view_fd and
-     * are written to pty_fd; a window size the GUI sets on its master is
-     * read back from view_fd and applied to pty_fd. One reader of pty_fd
-     * (the daemon) means read-screen and the GUI always see the same
-     * stream. -1 when no view is attached. */
-    int           view_fd;
-    char         *vpend;          /* output not yet accepted by the view */
-    size_t        vpend_len;
-    unsigned short view_cols, view_rows;
+    /* Attached views (GUIs, remote GUIs, the web client). The daemon owns
+     * the real pty (pty_fd) and relays it through raw-mode "view" ptys:
+     * each client holds a view's master (passed with SCM_RIGHTS by
+     * pane.attach, or relayed by the daemon in stream mode), the daemon
+     * holds its slave here. Output read from pty_fd goes to the scrollback
+     * AND to every view; bytes typed in any view are written to pty_fd; the
+     * size a view last changed to is applied to pty_fd. One reader of
+     * pty_fd (the daemon) means read-screen and every view see the same
+     * stream. Up to LMUX_PANE_MAX_VIEWS at once; when full, a new attach
+     * replaces the oldest. */
+    lmux_pane_view views[LMUX_PANE_MAX_VIEWS];
+    int           nviews;
     bool          pty_eof;        /* pty_fd hung up (child gone) */
     bool          exit_announced; /* pane.exited event already pushed */
 };
@@ -622,6 +630,7 @@ void pane_osc133_feed(lmux_pane *p, const char *data, size_t n);
 void pane_scrollback_free(lmux_pane *p);
 void pane_pump_output(lmux_pane *p, size_t max);
 void pane_view_pump_input(lmux_pane *p);
+bool lmux_pane_views_backlogged(const lmux_pane *p);
 int hook_event_from_name(const char *name);
 lmux_hook_script *hook_add(lmux_app *app, int ev, const char *command);
 bool hook_remove(lmux_app *app, int ev);
