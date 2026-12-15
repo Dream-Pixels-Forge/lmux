@@ -313,3 +313,59 @@ document.getElementById('term-open').addEventListener('click', openTerminal);
 loadPanes();
 
 init();
+
+// ── Pair a phone (Phase 5.3b) ──────────────────────────────
+let pairTimer = null;
+
+function drawQr(canvas, text) {
+    const qr = qrcode(0, 'M');
+    qr.addData(text);
+    qr.make();
+    const n = qr.getModuleCount();
+    const quiet = 4;
+    const scale = Math.floor(canvas.width / (n + 2 * quiet));
+    const off = Math.floor((canvas.width - scale * n) / 2);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#000';
+    for (let r = 0; r < n; r++)
+        for (let c = 0; c < n; c++)
+            if (qr.isDark(r, c)) ctx.fillRect(off + c * scale, off + r * scale, scale, scale);
+}
+
+async function pairPhone() {
+    const out = document.getElementById('pair-out');
+    let res;
+    try {
+        res = await api('/api/pair/start', { method: 'POST', body: '{}' });
+    } catch (e) {
+        res = { ok: false };
+    }
+    if (!res || !res.ok) {
+        out.hidden = false;
+        document.getElementById('pair-left').textContent = 'Could not make a pairing code.';
+        return;
+    }
+    const r = res.result;
+    drawQr(document.getElementById('pair-qr'), r.qr);
+    document.getElementById('pair-url').textContent = r.url;
+    document.getElementById('pair-code').textContent = r.code;
+    document.getElementById('pair-warn').hidden = !!r.reachable;
+    out.hidden = false;
+    clearInterval(pairTimer);
+    const left = document.getElementById('pair-left');
+    const tick = () => {
+        const s = Math.round(r.expires - Date.now() / 1000);
+        if (s <= 0) {
+            clearInterval(pairTimer);
+            out.hidden = true;
+            return;
+        }
+        left.textContent = `Expires in ${s} s`;
+    };
+    tick();
+    pairTimer = setInterval(tick, 1000);
+}
+
+document.getElementById('pair-btn').addEventListener('click', pairPhone);

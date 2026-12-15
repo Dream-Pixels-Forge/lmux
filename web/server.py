@@ -11,6 +11,10 @@ Endpoints:
     GET  /api/agents        — list agents
     GET  /api/notifications — list notifications
     GET  /                  — dashboard UI
+    POST /api/pair/start    — a pairing code for a phone (dashboard token)
+    GET  /phone             — the phone's approval page (device token)
+    GET  /phone/pair        — redeem a pairing code
+    GET  /phone/api/approvals, POST /phone/api/answer, POST /phone/api/unpair
 """
 import base64
 import http.server
@@ -30,6 +34,7 @@ import urllib.request
 # Add parent dir for daemon_client import
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gui"))
 from daemon_client import DaemonClient
+import lmux_devices
 
 
 # ── Configuration ───────────────────────────────────────────
@@ -46,6 +51,12 @@ WEB_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 WEB_TOKEN = secrets.token_hex(32)
 WEB_TOKEN_HEADER = "X-Lmux-Token"
 WEB_COOKIE = "lmux_web"
+# A paired phone (Phase 5.3b, THREAT-MODEL T9/T10): its device token is
+# only accepted under /phone, where it can list and answer waiting prompts
+# and nothing else. It never satisfies the dashboard's token check.
+DEVICE_COOKIE = "lmux_device"
+PAIR_FAILS_PER_MINUTE = 10
+DENY_MESSAGE = "Denied from your phone"
 
 # Every response: scripts and styles from this origin only (no inline
 # script: web/app.js), never framed, no referrer. 'unsafe-inline' styles
@@ -178,6 +189,8 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        if path == "/phone" or path.startswith("/phone/"):
+            return self._phone_get(path)
         if (path.startswith("/api/") and path != "/api/ping"
                 and not self._authed()):
             self._json_response({"ok": False, "error": "unauthorized"}, 401)
@@ -221,6 +234,15 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/login":
             self._sign_in()
+            return
+        if parsed.path.startswith("/phone/"):
+            self._phone_post(parsed.path)
+            return
+        if parsed.path == "/api/pair/start":
+            if not self._authed():
+                self._json_response({"ok": False, "error": "unauthorized"}, 401)
+                return
+            self._pair_start()
             return
         if parsed.path in ("/api/term/input", "/api/term/resize"):
             self._term_post(parsed.path)
@@ -525,6 +547,128 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
             return
         self._json_response({"ok": True})
 
+    # ── phone approvals (Phase 5.3b) ────────────────────────
+
+    pair_fails = []          # times of failed pairing attempts (all clients)
+    pair_lock = threading.Lock()
+
+    def _device(self):
+        """The paired device this request's cookie belongs to, or None."""
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == DEVICE_COOKIE and value:
+                return lmux_devices.check(value)
+        return None
+
+    def _pair_url(self):
+        host = self.headers.get("Host", "")
+        if self.extra_host:
+            port = self.server.server_address[1]
+            h = f"[{self.extra_host}]" if ":" in self.extra_host else self.extra_host
+            host = f"{h}:{port}"
+        return f"http://{host}/phone/pair"
+
+    def _pair_start(self):
+        p = lmux_devices.new_pairing_code()
+        url = self._pair_url()
+        self._json_response({"ok": True, "result": {
+            "code": p["code"], "expires": p["expires"], "url": url,
+            "qr": f"{url}#{p['code']}",
+            "reachable": self.extra_host is not None}})
+
+    def _send_html(self, body, status=200):
+        body = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _redirect(self, where, cookie=None):
+        self.send_response(303)
+        self.send_header("Location", where)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _phone_get(self, path):
+        if path == "/phone/pair":
+            return self._send_html(PHONE_PAIR_PAGE.replace("__ERROR__", ""))
+        dev = self._device()
+        if path in ("/phone", "/phone/"):
+            if not dev:
+                return self._redirect("/phone/pair")
+            return self._send_html(PHONE_PAGE.replace("__NAME__", html_escape(dev["name"])))
+        if path == "/phone/api/approvals":
+            if not dev:
+                return self._json_response({"ok": False, "error": "unauthorized"}, 401)
+            res = self.client.send("approval.list", {})
+            if not res.get("ok"):
+                return self._json_response({"ok": False, "error": "daemon"}, 502)
+            r = res.get("result") or {}
+            keep = ("id", "pane_id", "agent", "tool", "summary", "prompt_hash", "since_ms")
+            return self._json_response({"ok": True, "result": {
+                "away": bool(r.get("away")),
+                "approvals": [{k: a.get(k) for k in keep} for a in r.get("approvals") or []]}})
+        self.send_error(404)
+
+    def _phone_post(self, path):
+        length = min(int(self.headers.get("Content-Length", 0) or 0), 4096)
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        if path == "/phone/pair":
+            return self._phone_pair(raw)
+        dev = self._device()
+        if not dev:
+            return self._json_response({"ok": False, "error": "unauthorized"}, 401)
+        if path == "/phone/api/unpair":
+            lmux_devices.revoke(dev["id"])
+            return self._redirect("/phone/pair", f"{DEVICE_COOKIE}=; HttpOnly; "
+                                                 "SameSite=Strict; Path=/phone; Max-Age=0")
+        if path != "/phone/api/answer":
+            return self.send_error(404)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = None
+        if not isinstance(data, dict) or data.get("answer") not in ("allow", "deny"):
+            return self._json_response({"ok": False, "error": "bad request"}, 400)
+        # T10: an answer is allow or deny and nothing else. The deny message
+        # is fixed: a phone cannot send the agent any text.
+        args = {"id": str(data.get("id", ""))[:16],
+                "prompt_hash": str(data.get("prompt_hash", ""))[:32],
+                "answer": data["answer"]}
+        if data["answer"] == "deny":
+            args["message"] = DENY_MESSAGE
+        res = self.client.send("approval.answer", args)
+        if res.get("ok"):
+            return self._json_response({"ok": True, "result": res.get("result")})
+        err = (res.get("error") or {})
+        code = err.get("code", "error") if isinstance(err, dict) else "error"
+        return self._json_response({"ok": False, "error": code}, 409)
+
+    def _phone_pair(self, raw):
+        form = urllib.parse.parse_qs(raw)
+        code = (form.get("code") or [""])[0].strip()
+        name = (form.get("name") or [""])[0]
+        now = time.time()
+        with self.pair_lock:
+            self.pair_fails[:] = [t for t in self.pair_fails if now - t < 60]
+            if len(self.pair_fails) >= PAIR_FAILS_PER_MINUTE:
+                return self._send_html(PHONE_PAIR_PAGE.replace(
+                    "__ERROR__", '<p role="alert">Too many tries. Wait a minute.</p>'), 429)
+        dev = lmux_devices.redeem(code, name)
+        if not dev:
+            with self.pair_lock:
+                self.pair_fails.append(now)
+            return self._send_html(PHONE_PAIR_PAGE.replace(
+                "__ERROR__", '<p role="alert">That code is wrong or has expired. '
+                             'Make a new one on the computer.</p>'), 401)
+        max_age = int(dev["expires"] - now)
+        self._redirect("/phone", f"{DEVICE_COOKIE}={dev['token']}; HttpOnly; "
+                                 f"SameSite=Strict; Path=/phone; Max-Age={max_age}")
+
     def _api_notifications(self):
         """Get notification list."""
         return self.client.send("notification.list")
@@ -532,6 +676,45 @@ class LmuxAPIHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         """Suppress default HTTP logging."""
         pass
+
+
+def html_escape(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+PHONE_PAIR_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>Pair with lmux</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="/style.css"></head>
+<body class="phone"><main class="sign-in">
+<h1>Pair with lmux</h1>
+<p>On the computer, use <b>Pair a phone</b> on the dashboard and scan its
+code, or run <code>lmux devices pair</code> and type the code here.</p>
+<form method="post" action="/phone/pair">
+<input id="pair-code" name="code" autocomplete="off" autocapitalize="off"
+       spellcheck="false" aria-label="Pairing code" placeholder="Pairing code">
+<input name="name" maxlength="40" aria-label="Name for this phone"
+       placeholder="Name for this phone">
+<p><button type="submit">Pair</button></p>
+</form>__ERROR__
+<p class="hint">This phone will be able to see what your agents ask
+permission for, and answer allow or deny, for 30 days. Nothing else.</p>
+</main><script src="/phone.js"></script></body></html>
+"""
+
+PHONE_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>lmux approvals</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="/style.css"></head>
+<body class="phone"><main>
+<header><h1>Approvals</h1><span id="away" class="status">…</span></header>
+<div id="list" class="approvals" aria-live="polite">Loading…</div>
+<form method="post" action="/phone/api/unpair" class="unpair">
+<span class="hint">Paired as __NAME__</span> <button type="submit">Unpair</button>
+</form>
+</main><script src="/phone.js"></script></body></html>
+"""
 
 
 # ── Threaded server ─────────────────────────────────────────

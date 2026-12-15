@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- `lmux web` passed only `--port` to the dashboard server, so `--host`
+  (a Tailscale address, to reach it from a phone) and `--insecure-listen`
+  were ignored. Every option is passed through now.
 - Flatpak: the sandbox had no access to the home folder, so shells and
   agents in lmux could not see the user's projects, and `lmux agent-hooks`
   could not reach the agents' configs. The Flatpak now has
@@ -148,6 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- Phone approvals (Phase 5.3b). "Pair a phone" on the web dashboard shows
+  a QR code (single use, 2 minutes); the phone then gets a page listing the
+  prompts waiting while `lmux away` is on, each with Allow and Deny, and
+  nothing else: its device token cannot open the dashboard, terminals or
+  commands. Tokens last 30 days and are stored hashed. `lmux devices`
+  lists paired phones; `lmux devices revoke ID|all`, `renew ID` and
+  `pair` (a code to type in) manage them.
 - Approvals while you are away (Phase 5.3a). `lmux away on` makes Claude
   Code's permission prompts wait for an answer instead of the desktop
   dialog; `lmux approvals` lists them and `lmux approvals allow|deny <id>
