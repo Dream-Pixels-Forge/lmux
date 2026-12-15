@@ -103,7 +103,19 @@ jobs:
         run: cargo build --locked --release
 
       - name: GUI end-to-end (Xvfb)
-        run: python3 tests/test_gui_rs.py
+        env:
+          LMUX_GUI_SHOTS: ${{ runner.temp }}/gui-shots
+        run: |
+          mkdir -p "$LMUX_GUI_SHOTS"
+          python3 tests/test_gui_rs.py
+
+      - name: Keep the GUI tests' screenshots
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gui-rs-screenshots
+          path: ${{ runner.temp }}/gui-shots
+          if-no-files-found: ignore
 
   # The 313-test Python suite is the only full gate: --unit covers the C
   # units, but every daemon behavior (pty, snapshot, harness) is exercised
@@ -218,6 +230,9 @@ jobs:
             exit 1
           fi
 
+      - name: Flatpak crate list matches gui-rs/Cargo.lock
+        run: python3 scripts/flatpak-cargo-sources.py --check
+
       - name: Check for common issues
         run: |
           # Check for TODO/FIXME/HACK/XXX markers. Match whole words only:
@@ -309,5 +324,12 @@ jobs:
           # ref name and searches the default remote instead — the first run
           # died with "'build' is not a valid name: Names must contain at
           # least 2 periods" after a fully successful build.
-          flatpak install --user "$PWD/build/flatpak/repo" io.github.lmux.lmux -y
+          # --reinstall: the runtime cache above also restores the app a
+          # previous run installed, and a plain install keeps that stale copy
+          # ("already installed"), so the checks below ran the old build.
+          flatpak install --user --reinstall "$PWD/build/flatpak/repo" io.github.lmux.lmux -y
           flatpak run io.github.lmux.lmux --version
+          # The GUI links against the runtime's GTK4, libadwaita and VTE:
+          # --help returns before opening a display.
+          flatpak run --command=lmux-gtk io.github.lmux.lmux --help
+          flatpak run --command=lmux-gui io.github.lmux.lmux --help

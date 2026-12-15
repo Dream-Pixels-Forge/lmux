@@ -11,6 +11,7 @@ name = "lmux-gtk"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 lmux-client = { path = "../client" }
 gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }

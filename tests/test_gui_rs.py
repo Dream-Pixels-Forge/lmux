@@ -16,7 +16,9 @@ with xdotool, and every result checked in the daemon's own state:
   * the font set in the daemon's config is the terminals' font, and the
     settings dialog (Ctrl+,) saves a change through config.set;
   * a task's card shows its +/- line counts, and Ctrl+Shift+G shows its diff
-    (checked by colour: the dialog draws added lines green).
+    (checked by colour: the dialog draws added lines green);
+  * with no daemon running, the GUI starts one (as the GTK3 GUI does);
+  * startup with 10 panes stays under the 300 ms budget (release build).
 
 Skipped when lmux-gtk, build/lmux, Xvfb or xdotool is missing.
 
@@ -29,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 import time
@@ -97,6 +100,7 @@ class TestRustGui(unittest.TestCase):
             if pred():
                 return
             time.sleep(0.1)
+        self.save_shot(f"timeout-{self._testMethodName}")
         self.fail(f"timed out waiting for {what}")
 
     def cmd(self, *args):
@@ -267,18 +271,34 @@ class TestRustGui(unittest.TestCase):
 
     def test_palette_runs_a_command(self):
         self.start_gui()
-        self.keys("ctrl+k")
-        time.sleep(0.8)
+        self.open_palette()
         subprocess.run(["xdotool", "type", "--delay", "20", "split below"], env=self.env,
                        check=True)
         time.sleep(0.3)
-        if os.environ.get("LMUX_GUI_SHOTS"):
-            img = self.shot()
-            img and img.save(os.path.join(os.environ["LMUX_GUI_SHOTS"], "palette.png"))
+        self.save_shot("palette")
         self.keys("Return")
         self.wait(lambda: len(self.pane_ids()) == 2, "the palette's split")
         split = next(p for p in self._panes() if p["id"] == max(self.pane_ids()))
         self.assertEqual(split["split_dir"], "v")
+
+    def open_palette(self):
+        """Ctrl+K, then wait until the dialog is on screen before typing."""
+        before = self.shot()
+        self.keys("ctrl+k")
+        if before is None:
+            time.sleep(0.8)
+            return
+        box = (400, 100, 1000, 700)
+        self.wait(lambda: self.shot().crop(box).tobytes() != before.crop(box).tobytes(),
+                  "the palette to open")
+        time.sleep(0.2)
+
+    def save_shot(self, name):
+        """With LMUX_GUI_SHOTS=DIR (CI sets it), keep the screen as DIR/name.png."""
+        if os.environ.get("LMUX_GUI_SHOTS"):
+            img = self.shot()
+            if img is not None:
+                img.save(os.path.join(os.environ["LMUX_GUI_SHOTS"], f"{name}.png"))
 
     def shot(self):
         """The screen, as a PIL image (None without PIL or ImageMagick)."""
@@ -344,8 +364,7 @@ class TestRustGui(unittest.TestCase):
             self.assertGreater(self.count_near(img, green, (0, 50, 285, 400)), 5,
                                "the task card shows its +N count")
         # Go to the task (palette), then Ctrl+Shift+G.
-        self.keys("ctrl+k")
-        time.sleep(0.8)
+        self.open_palette()
         subprocess.run(["xdotool", "type", "--delay", "20", "demo task"], env=self.env, check=True)
         time.sleep(0.3)
         self.keys("Return")
@@ -356,6 +375,8 @@ class TestRustGui(unittest.TestCase):
         after = self.shot()
         if os.environ.get("LMUX_GUI_SHOTS") and after is not None:
             after.save(os.path.join(os.environ["LMUX_GUI_SHOTS"], "diff-view.png"))
+        if before is not None and self.count_near(after, green, (300, 50, 1280, 820)) < 200:
+            self.save_shot("diff-view-failed")
         if before is not None:
             body = (300, 50, 1280, 820)
             self.assertGreater(self.count_near(after, green, body),
@@ -367,6 +388,59 @@ class TestRustGui(unittest.TestCase):
         task_pane = self.request("task.get", name="demo")["pane_id"]
         self.type("echo BACK-IN-TASK")
         self.assertTrue(self.screen_has(task_pane, "BACK-IN-TASK"), self.screen(task_pane))
+
+    def test_starts_the_daemon_when_none_runs(self):
+        # Stop the daemon setUp started; the GUI must start its own.
+        daemon = self.procs.pop()
+        daemon.terminate()
+        daemon.wait(5)
+        self.sock.unlink(missing_ok=True)
+        self.env["LMUX_BIN"] = str(LMUX)
+        self.start_gui()
+        self.wait(lambda: self.sock.exists(), "the GUI to start a daemon")
+        try:
+            self.ws = self.cmd("workspace.list")["workspaces"][0]["id"]
+            self.wait(lambda: self.pane_ids(), "a pane")
+            first = self.pane_ids()[0]
+            self.type("echo AUTOSTARTED")
+            self.assertTrue(self.screen_has(first, "AUTOSTARTED"), self.screen(first))
+        finally:
+            # That daemon runs in its own session: stop it ourselves.
+            subprocess.run(["pkill", "-f", f"{self.sock} daemon"], env=self.env)
+            self.wait(lambda: subprocess.run(["pgrep", "-f", f"{self.sock} daemon"],
+                                             capture_output=True).returncode != 0,
+                      "the daemon to stop")
+
+    @unittest.skipUnless((ROOT / "gui-rs/target/release/lmux-gtk").exists(), "needs a release build")
+    def test_startup_with_ten_panes_is_under_300_ms(self):
+        first = self.pane_ids()[0]
+        pane = first
+        for i in range(9):  # 10 panes, alternating directions
+            pane = self.request("surface.split", workspace_id=self.ws, pane_id=pane,
+                                direction="h" if i % 2 else "v")["id"]
+        self.assertEqual(len(self.pane_ids()), 10)
+        best = None
+        for _ in range(3):  # best of three: the first run warms the page cache
+            log = self.tmp / "gui.log"
+            # Xvfb has no GPU: the GL renderers would compile their shaders
+            # on the CPU (llvmpipe), ~100 ms a real GPU does not pay. Cairo
+            # measures the app's own work: GTK start, layout, 10 attaches.
+            env = dict(self.env, LMUX_GTK_TIMING="1", GSK_RENDERER="cairo")
+            with open(log, "w") as err:
+                p = subprocess.Popen([str(ROOT / "gui-rs/target/release/lmux-gtk"), "--socket",
+                                      str(self.sock)], env=env, stdout=subprocess.DEVNULL,
+                                     stderr=err)
+            try:
+                self.wait(lambda: "ready in" in log.read_text(), "the startup report", 15)
+            finally:
+                p.terminate()
+                p.wait(5)
+            ms = int(re.search(r"ready in (\d+) ms \((\d+) panes\)", log.read_text()).group(1))
+            self.assertIn("(10 panes)", log.read_text())
+            best = ms if best is None else min(best, ms)
+        print(f"\n    lmux-gtk startup with 10 panes: {best} ms", file=sys.stderr)
+        budget = int(os.environ.get("LMUX_GTK_STARTUP_BUDGET_MS", "300"))
+        self.assertLess(best, budget)
 
 
 if __name__ == "__main__":
