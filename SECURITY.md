@@ -12,6 +12,11 @@
 Only the latest release receives security updates. Users on older versions
 should upgrade.
 
+## Threat model
+
+Local use: the daemon's socket admits only its own user (`SO_PEERCRED`).
+Remote and mobile access (Phase 5): see [THREAT-MODEL.md](THREAT-MODEL.md).
+
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in lmux, please report it
@@ -121,6 +126,14 @@ lmux applies the following hardening practices:
   `--filesystem=home`: the shells and agents you run in it work on your
   files with your permissions, as in any terminal. Do not treat the
   sandbox as a boundary around what you run in lmux.
+- **Task setup scripts (approve by content)** — A repository's
+  `.lmux/setup.sh` runs in each new task worktree (`lmux task new`) only
+  after the user approves that exact content: its SHA-256 is pinned per
+  repository in `~/.config/lmux/task_setup_trust.json` (mode 0600), and
+  any change asks again. The script is shown in full before approval.
+  Off a terminal an unapproved script is skipped with a note (fail
+  closed); `--trust-setup` and `lmux task trust --yes` are the explicit
+  non-interactive approvals. It runs as the user with no sandbox.
 - **HTTP log server (opt-in, token, loopback Host)** — The log server
   (`/api/logs`, `/api/logs/stream`) is off unless the daemon is started
   with `--http-port N` or `LMUX_HTTP_PORT=N`. It binds 127.0.0.1 only.
