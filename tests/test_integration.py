@@ -7865,6 +7865,189 @@ class TestAgentState(unittest.TestCase):
             tap.close()
 
 
+class TestApprovals(unittest.TestCase):
+    """Phase 5.3a: while away is on, a Claude Code permission prompt waits for an
+    answer from `lmux approvals` (later the phone), bound to the prompt's hash."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _ensure_daemon()
+        cls.sock = _daemon.socket_path
+
+    def setUp(self):
+        self.c.assert_ok("approval.away", {"on": "off"})
+
+    def tearDown(self):
+        self.c.assert_ok("approval.away", {"on": "off"})
+
+    _pane = TestAgentState._pane
+    _cli = TestAgentState._cli
+
+    HOOK = json.dumps({"session_id": "s-9", "hook_event_name": "PermissionRequest",
+                       "tool_name": "Bash",
+                       "tool_input": {"command": "rm -rf build", "description": "clean"}})
+
+    def _hook(self, pane, agent="claude", wait="20"):
+        env = dict(os.environ, LMUX_SOCKET_PATH=self.sock, LMUX_PANE_ID=str(pane))
+        p = subprocess.Popen([str(_LMUX_BIN), "agent", "report", "blocked", "--agent", agent,
+                              "--from-stdin", "--decide", "--wait", wait], env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        p.stdin.write(self.HOOK)
+        p.stdin.close()
+        return p
+
+    def _pending(self, pane, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            got = [a for a in self.c.assert_ok("approval.list", {})["approvals"]
+                   if a["pane_id"] == pane]
+            if got:
+                return got[0]
+            time.sleep(0.05)
+        self.fail("no pending approval for pane %s" % pane)
+
+    def _finish(self, p):
+        out = p.stdout.read()
+        p.wait(timeout=10)
+        return p.returncode, out
+
+    def test_away_off_returns_at_once_with_no_decision(self):
+        _, pane = self._pane()
+        t0 = time.time()
+        r = self._cli("agent", "report", "blocked", "--agent", "claude", "--from-stdin",
+                      "--decide", pane=pane, stdin=self.HOOK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertLess(time.time() - t0, 3)
+        st = self.c.assert_ok("agent.states", {"pane_id": str(pane)})["agents"][0]
+        self.assertEqual(st["state"], "blocked")
+        self.assertEqual(st["reason"], "Bash")
+        self.assertEqual(self.c.assert_ok("approval.list", {})["approvals"], [])
+
+    def test_allow_from_cli_becomes_hook_decision(self):
+        tap = _EventTap(self.sock)
+        try:
+            _, pane = self._pane()
+            self.assertEqual(self._cli("away", "on").stdout.strip(), "away: on")
+            hook = self._hook(pane)
+            a = self._pending(pane)
+            self.assertEqual((a["agent"], a["tool"], a["summary"]), ("claude", "Bash", "rm -rf build"))
+            self.assertRegex(a["prompt_hash"], r"^[0-9a-f]{16}$")
+            self.assertIsNotNone(tap.wait_for("approval.requested", lambda d: d.get("id") == a["id"]))
+            time.sleep(0.4)
+            self.assertIsNone(hook.poll(), "the hook must wait for an answer")
+            r = self._cli("approvals", "allow", str(a["id"]), a["prompt_hash"])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rc, out = self._finish(hook)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out), {"hookSpecificOutput": {
+                "hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}})
+            self.assertIsNotNone(tap.wait_for("approval.resolved",
+                                              lambda d: d.get("id") == a["id"] and d.get("state") == "allow"))
+            self.assertEqual(self.c.assert_ok("approval.list", {})["approvals"], [])
+        finally:
+            tap.close()
+
+    def test_deny_carries_message(self):
+        _, pane = self._pane()
+        self.c.assert_ok("approval.away", {"on": "on"})
+        hook = self._hook(pane)
+        a = self._pending(pane)
+        self.c.assert_ok("approval.answer", {"id": str(a["id"]), "prompt_hash": a["prompt_hash"],
+                                             "answer": "deny", "message": "not \"now\""})
+        rc, out = self._finish(hook)
+        self.assertEqual(rc, 0)
+        dec = json.loads(out)["hookSpecificOutput"]["decision"]
+        self.assertEqual(dec, {"behavior": "deny", "message": "not \"now\""})
+
+    def test_stale_hash_and_double_answer_are_refused(self):
+        _, pane = self._pane()
+        self.c.assert_ok("approval.away", {"on": "on"})
+        hook = self._hook(pane)
+        a = self._pending(pane)
+        args = {"id": str(a["id"]), "prompt_hash": "0" * 16, "answer": "allow"}
+        bad = self.c.send("approval.answer", args)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"]["code"], "stale")
+        self.assertIsNone(hook.poll())
+        bogus = self.c.send("approval.answer", dict(args, answer="maybe"))
+        self.assertEqual(bogus["error"]["code"], "invalid_params")
+        ok = dict(args, prompt_hash=a["prompt_hash"], answer="deny")
+        self.c.assert_ok("approval.answer", ok)
+        again = self.c.send("approval.answer", dict(ok, answer="allow"))
+        self.assertFalse(again["ok"])
+        self.assertIn(again["error"]["code"], ("conflict", "not_found"))
+        rc, out = self._finish(hook)
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["decision"]["behavior"], "deny")
+
+    def test_away_off_withdraws_waiting_prompts(self):
+        _, pane = self._pane()
+        self.c.assert_ok("approval.away", {"on": "on"})
+        hook = self._hook(pane)
+        a = self._pending(pane)
+        res = self.c.assert_ok("approval.away", {"on": "off"})
+        self.assertFalse(res["away"])
+        self.assertGreaterEqual(res["withdrawn"], 1)
+        rc, out = self._finish(hook)
+        self.assertEqual((rc, out), (0, ""))
+        late = self.c.send("approval.answer", {"id": str(a["id"]), "prompt_hash": a["prompt_hash"],
+                                               "answer": "allow"})
+        self.assertFalse(late["ok"])
+
+    def test_hook_timeout_cancels_its_prompt(self):
+        _, pane = self._pane()
+        self.c.assert_ok("approval.away", {"on": "on"})
+        hook = self._hook(pane, wait="0.6")
+        a = self._pending(pane)
+        rc, out = self._finish(hook)
+        self.assertEqual((rc, out), (0, ""))
+        ids = [x["id"] for x in self.c.assert_ok("approval.list", {})["approvals"]]
+        self.assertNotIn(a["id"], ids)
+
+    def test_other_agents_are_not_registered(self):
+        _, pane = self._pane()
+        self.c.assert_ok("approval.away", {"on": "on"})
+        rc, out = self._finish(self._hook(pane, agent="codex"))
+        self.assertEqual((rc, out), (0, ""))
+        self.assertEqual([x for x in self.c.assert_ok("approval.list", {})["approvals"]
+                          if x["pane_id"] == pane], [])
+
+    def test_request_without_pane_fails(self):
+        self.c.assert_ok("approval.away", {"on": "on"})
+        bad = self.c.send("approval.request", {"agent": "claude", "tool": "Bash"})
+        self.assertFalse(bad["ok"])
+
+    def test_pane_cannot_answer_its_own_prompt(self):
+        tmp = Path(tempfile.mkdtemp(prefix="lmux-appr-"))
+        ticket, out = tmp / "ticket", tmp / "out"
+        lmux = shlex.quote(str(_LMUX_BIN))
+        script = tmp / "self.sh"
+        script.write_text(
+            "#!/bin/sh\n"
+            f"while [ ! -s {shlex.quote(str(ticket))} ]; do sleep 0.05; done\n"
+            f"{lmux} approvals allow $(cat {shlex.quote(str(ticket))}) "
+            f"> {shlex.quote(str(out))}.tmp 2>&1\n"
+            f"mv {shlex.quote(str(out))}.tmp {shlex.quote(str(out))}\n"
+            "sleep 30\n")
+        try:
+            _, pane = self._pane(f"/bin/sh {shlex.quote(str(script))}")
+            self.c.assert_ok("approval.away", {"on": "on"})
+            req = self.c.assert_ok("approval.request", {"pane_id": str(pane), "agent": "claude",
+                                                        "tool": "Bash", "summary": "x"})
+            self.assertTrue(req["pending"])
+            ticket.write_text(f"{req['id']} {req['prompt_hash']}\n")
+            end = time.time() + 10
+            while not out.exists() and time.time() < end:
+                time.sleep(0.05)
+            self.assertIn("own pane cannot answer", out.read_text())
+            got = self.c.assert_ok("approval.get", {"id": str(req["id"])})
+            self.assertEqual(got["state"], "pending")
+            self.c.assert_ok("approval.cancel", {"id": str(req["id"])})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestAgentHooksEndToEnd(unittest.TestCase):
     """`lmux agent-hooks install`, then an agent firing those hooks in a pane.
 

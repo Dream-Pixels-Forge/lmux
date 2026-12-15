@@ -148,6 +148,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ### Added
+- Approvals while you are away (Phase 5.3a). `lmux away on` makes Claude
+  Code's permission prompts wait for an answer instead of the desktop
+  dialog; `lmux approvals` lists them and `lmux approvals allow|deny <id>
+  <hash>` answers one (the phone page in 5.3b uses the same commands). The
+  answer goes back as the hook's decision, never as keystrokes, and only
+  to the exact prompt you saw. `lmux away off` sends any waiting prompt
+  back to the desktop. Re-run `lmux agent-hooks install claude` to get the
+  new PermissionRequest hook; `agent-hooks status` shows older installs as
+  partial.
 - The web client has a terminal: pick a pane, open it, type (vendored
   xterm.js 5.5, no CDN). It is one more view of the pane, next to the
   desktop's. The page is served with a strict Content-Security-Policy (no
