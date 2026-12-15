@@ -164,6 +164,13 @@ jobs:
           python3 tests/test_agent_markers.py
           python3 tests/test_lmux_tasks.py
 
+      # The web dashboard and SSH gates (DNS rebinding, sign-in, CSRF,
+      # traversal, XSS, host keys). They ran nowhere until Phase 5.
+      - name: Run security gate tests
+        run: |
+          python3 tests/test_web_gates.py
+          python3 tests/test_ssh_gates.py
+
   sanitizers:
     runs-on: ubuntu-latest
     steps:

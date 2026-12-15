@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- The web dashboard (`lmux web`, `web/server.py`) could be driven by any
+  web page you visited while it ran, and by any other user on the machine.
+  It answered every Host name, so a page could rebind its own name to
+  127.0.0.1 (DNS rebinding), load the dashboard, read the command token
+  out of it, and run commands in your terminals. Its read API needed no
+  token at all. Now: requests must name this server in Host (loopback, or
+  the `--host` given); `/api/*` needs the token (header, or the cookie set
+  by signing in with it); the page is only served after signing in, and
+  the token is printed where the server started instead of being served;
+  a browser POST must come from this origin.
+- `lmux web` looked for `web/server.py` in the current directory first, so
+  running it inside a cloned repository ran that repository's script. It
+  now only uses the dashboard next to its own binary or in
+  /usr/share/lmux.
 - The HTTP log server is now opt-in and authenticated. It used to start
   with every daemon on 127.0.0.1:8080 with no access control, so any local
   user could read the daemon's logs, a web page could read them through
@@ -44,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stat()`ing the socket path; concurrent connections are capped (256).
 
 ### Fixed
+- `lmux web --port N` ignored N and always used 8080.
 - A workspace created with a directory could lose it to the daemon's own
   directory, and every pane opened after that started there. The cwd
   tracker read a new pane's directory between fork and exec, before the
